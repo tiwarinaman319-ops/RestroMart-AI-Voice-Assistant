@@ -3,15 +3,20 @@ import type {
   BookingCardData,
   BookingsListCardData,
   DealChatCardData,
+  DemoSmsPreview,
   HandoverPinCardData,
   HandoffCardData,
   IdentityVerifyCardData,
   InlineCardData,
   KbCitationCardData,
   KhataCardData,
+  KhataInvoice,
   MandiQuoteItem,
   MandiRatesCardData,
   McpResultCardData,
+  PaymentMethodKind,
+  PaymentOrderRecord,
+  PaymentOtpCardData,
   PollsListCardData,
   SosPollCardData,
   TicketsListCardData,
@@ -36,6 +41,14 @@ export interface ActionCardProps {
   }) => Promise<BookingCardData | null>;
   onConfirmCancelBooking: (bookingId: string) => Promise<BookingCardData | null>;
   onEscalateHuman: (reason: string, summary: string) => Promise<void>;
+  onSmsPreview?: (sms: DemoSmsPreview) => void;
+  onOpenRazorpayOrder?: (orderId: string) => void;
+  onPaymentOtpCaptured?: (payload: {
+    order: PaymentOrderRecord;
+    invoice?: KhataInvoice;
+    invoices?: KhataInvoice[];
+    totalOutstandingInr?: number;
+  }) => void;
   onQuickPrompt: (prompt: string) => void;
   onNotify: (msg: string) => void;
 }
@@ -1433,7 +1446,565 @@ export function ActionCard(props: ActionCardProps) {
       );
     case 'bookings_list':
       return <BookingsListCard card={card} onQuickPrompt={props.onQuickPrompt} />;
+    case 'payment_otp':
+      return (
+        <PaymentOtpCard
+          card={card}
+          onUpdateCard={props.onUpdateCard}
+          onSmsPreview={props.onSmsPreview}
+          onOpenRazorpayOrder={props.onOpenRazorpayOrder}
+          onPaymentOtpCaptured={props.onPaymentOtpCaptured}
+          onNotify={props.onNotify}
+        />
+      );
     default:
       return null;
   }
+}
+
+function PaymentOtpCard({
+  card,
+  onUpdateCard,
+  onSmsPreview,
+  onOpenRazorpayOrder,
+  onPaymentOtpCaptured,
+  onNotify,
+}: {
+  card: PaymentOtpCardData;
+  onUpdateCard: (updated: PaymentOtpCardData) => void;
+  onSmsPreview?: (sms: DemoSmsPreview) => void;
+  onOpenRazorpayOrder?: (orderId: string) => void;
+  onPaymentOtpCaptured?: (payload: {
+    order: PaymentOrderRecord;
+    invoice?: KhataInvoice;
+    invoices?: KhataInvoice[];
+    totalOutstandingInr?: number;
+  }) => void;
+  onNotify: (msg: string) => void;
+}) {
+  const [method, setMethod] = useState<PaymentMethodKind>(card.method || 'upi');
+  const [upiId, setUpiId] = useState(card.upiId || '');
+  const [phoneNumber, setPhoneNumber] = useState(card.phoneNumber || '');
+  const [methodDetail, setMethodDetail] = useState(card.methodDetail || '');
+  const [otpInput, setOtpInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(card.errorMessage || null);
+  const [secondsLeft, setSecondsLeft] = useState<number>(card.expiresInSecs ?? 300);
+
+  useEffect(() => {
+    setMethod(card.method || 'upi');
+    if (card.upiId) setUpiId(card.upiId);
+    if (card.phoneNumber) setPhoneNumber(card.phoneNumber);
+    if (card.methodDetail) setMethodDetail(card.methodDetail);
+    setLocalError(card.errorMessage || null);
+    if (card.step === 'otp_sent') {
+      setSecondsLeft(card.expiresInSecs ?? 300);
+    }
+  }, [
+    card.method,
+    card.upiId,
+    card.phoneNumber,
+    card.methodDetail,
+    card.errorMessage,
+    card.step,
+    card.challengeId,
+    card.expiresInSecs,
+  ]);
+
+  useEffect(() => {
+    if (card.step !== 'otp_sent' || secondsLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [card.step, secondsLeft]);
+
+  const formatTimer = (s: number) =>
+    `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
+  const handleSendOtp = async () => {
+    const cleanPhone = phoneNumber.trim();
+    if (!cleanPhone) {
+      setLocalError('Enter the mobile number where the 6-digit OTP should be sent.');
+      return;
+    }
+    setBusy(true);
+    setLocalError(null);
+    try {
+      const res = await fetch('/api/payments/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: card.orderId,
+          phoneNumber: cleanPhone,
+          method,
+          upiId: method === 'upi' ? upiId.trim() || undefined : undefined,
+          methodDetail: method !== 'upi' ? methodDetail.trim() || undefined : undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        challengeId?: string;
+        toPhone?: string;
+        maskedPhone?: string;
+        method?: PaymentMethodKind;
+        upiId?: string;
+        methodDetail?: string;
+        deliveryChannel?: 'sms_live' | 'sandbox_demo';
+        expiresInSecs?: number;
+        smsSender?: string;
+        demoSmsPreview?: DemoSmsPreview;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.challengeId) {
+        setLocalError(data.error || 'Could not send OTP. Please check the phone number.');
+        return;
+      }
+      setOtpInput('');
+      setSecondsLeft(data.expiresInSecs ?? 300);
+      if (data.demoSmsPreview && onSmsPreview) {
+        onSmsPreview(data.demoSmsPreview);
+      }
+      onUpdateCard({
+        ...card,
+        method: data.method || method,
+        upiId: data.upiId || upiId.trim() || undefined,
+        methodDetail: data.methodDetail || methodDetail.trim() || undefined,
+        phoneNumber: data.toPhone || cleanPhone,
+        maskedPhone: data.maskedPhone,
+        step: 'otp_sent',
+        challengeId: data.challengeId,
+        deliveryChannel: data.deliveryChannel,
+        expiresInSecs: data.expiresInSecs ?? 300,
+        attemptsLeft: 5,
+        smsSender: data.smsSender,
+        demoSmsPreview: data.demoSmsPreview,
+        errorMessage: undefined,
+      });
+      onNotify(
+        data.deliveryChannel === 'sms_live'
+          ? `Live SMS OTP sent to ${data.toPhone}`
+          : `DEMO SMS OTP sent to ${data.toPhone}`,
+      );
+    } catch {
+      setLocalError('Network error while sending OTP.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    const cleanOtp = otpInput.replace(/\D/g, '').slice(0, 6);
+    if (cleanOtp.length !== 6) {
+      setLocalError('Enter all 6 digits of the OTP.');
+      return;
+    }
+    setBusy(true);
+    setLocalError(null);
+    try {
+      const res = await fetch('/api/payments/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: card.orderId,
+          challengeId: card.challengeId,
+          otp: cleanOtp,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        confirmed?: boolean;
+        order?: PaymentOrderRecord;
+        invoice?: KhataInvoice;
+        invoices?: KhataInvoice[];
+        totalOutstandingInr?: number;
+        toPhone?: string;
+        maskedPhone?: string;
+        deliveryChannel?: 'sms_live' | 'sandbox_demo';
+        attemptsLeft?: number;
+        locked?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.order) {
+        setLocalError(data.error || 'OTP verification failed.');
+        onUpdateCard({
+          ...card,
+          step: data.locked ? 'details' : 'otp_sent',
+          attemptsLeft: data.attemptsLeft,
+          errorMessage: data.error,
+        });
+        return;
+      }
+
+      if (data.confirmed && data.order.status === 'paid') {
+        onUpdateCard({
+          ...card,
+          step: 'paid',
+          method: data.order.method || method,
+          methodDetail: data.order.methodLabel,
+          phoneNumber: data.toPhone || card.phoneNumber,
+          maskedPhone: data.maskedPhone || card.maskedPhone,
+          razorpayPaymentId: data.order.razorpayPaymentId,
+          utrRef: data.order.utrRef,
+          signatureVerified: data.order.signatureVerified,
+          paidAt: data.order.paidAt,
+          demoSmsPreview: undefined,
+          errorMessage: undefined,
+        });
+        onPaymentOtpCaptured?.({
+          order: data.order,
+          invoice: data.invoice,
+          invoices: data.invoices,
+          totalOutstandingInr: data.totalOutstandingInr,
+        });
+      } else {
+        setLocalError(data.order.failureReason || 'Bank declined this payment.');
+        onUpdateCard({
+          ...card,
+          step: 'failed',
+          errorMessage: data.order.failureReason || 'Bank declined this payment.',
+          demoSmsPreview: undefined,
+        });
+      }
+    } catch {
+      setLocalError('Network error while verifying OTP.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyReceipt = async () => {
+    const txt = `RestroMart Razorpay Receipt\nOrder: ${card.orderId}\nAmount: ₹${card.amountInr}\nVendor: ${card.vendorName}\nPayment ID: ${card.razorpayPaymentId || '—'}\nUTR: ${card.utrRef || '—'}\nPhone: ${card.maskedPhone || '—'}`;
+    try {
+      await navigator.clipboard.writeText(txt);
+      onNotify('Copied payment receipt');
+    } catch {
+      onNotify(card.utrRef || card.orderId);
+    }
+  };
+
+  return (
+    <div className="rounded-[12px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-low overflow-hidden shadow-xs">
+      {/* Header */}
+      <div className="px-4 py-3 bg-[#072654] text-white flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="material-symbols-outlined text-[15px] text-sky-300" aria-hidden="true">
+              verified_user
+            </span>
+            <span className="font-mono text-[10px] uppercase tracking-wider text-sky-200">
+              Razorpay · Mobile OTP
+            </span>
+          </div>
+          <p className="font-title text-[13px] font-semibold truncate mt-0.5">
+            {card.vendorName}
+          </p>
+          <p className="font-mono text-[10px] text-white/65 truncate">
+            {card.orderId}
+            {card.invoiceId ? ` · ${card.invoiceId}` : ''}
+          </p>
+        </div>
+        <div className="text-right shrink-0">
+          <p className="font-mono text-[18px] font-semibold tabular-nums leading-none">
+            ₹{card.amountInr.toLocaleString('en-IN')}
+          </p>
+          <span className="inline-block mt-1 px-1.5 py-0.5 rounded-[4px] bg-white/12 font-mono text-[9.5px] uppercase tracking-wider text-sky-100">
+            {card.step === 'paid'
+              ? 'Paid'
+              : card.step === 'otp_sent'
+              ? 'OTP Sent'
+              : card.step === 'failed'
+              ? 'Failed'
+              : 'Pending'}
+          </span>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="p-3.5 flex flex-col gap-3">
+        {localError && card.step !== 'paid' && (
+          <div className="rounded-[8px] border border-red-500/35 bg-red-500/10 px-2.5 py-2 text-[11.5px] text-red-700 dark:text-red-300">
+            {localError}
+          </div>
+        )}
+
+        {card.step === 'details' && (
+          <>
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { id: 'upi', label: 'UPI', icon: 'qr_code_2' },
+                  { id: 'card', label: 'Card', icon: 'credit_card' },
+                  { id: 'netbanking', label: 'Bank', icon: 'account_balance' },
+                  { id: 'wallet', label: 'Wallet', icon: 'account_balance_wallet' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setMethod(m.id)}
+                  className={`py-1.5 px-1 rounded-[7px] border flex flex-col items-center gap-0.5 text-[10.5px] font-label cursor-pointer transition-colors ${
+                    method === m.id
+                      ? 'border-[#0B5ED7] bg-[#0B5ED7]/10 text-[#072654] dark:text-sky-300'
+                      : 'border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                    {m.icon}
+                  </span>
+                  <span>{m.label}</span>
+                </button>
+              ))}
+            </div>
+
+            {method === 'upi' && (
+              <label className="flex flex-col gap-1">
+                <span className="font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  UPI ID / VPA
+                </span>
+                <input
+                  type="text"
+                  value={upiId}
+                  onChange={(e) => setUpiId(e.target.value)}
+                  placeholder="yourname@okaxis or success@razorpay"
+                  className="w-full rounded-[7px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-2.5 py-1.5 font-mono text-[12px] text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-[#0B5ED7]/35"
+                />
+              </label>
+            )}
+
+            {method === 'card' && (
+              <div className="flex gap-1">
+                {['Visa 1111', 'Mastercard 5454', 'RuPay 9001'].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setMethodDetail(preset)}
+                    className={`flex-1 py-1 px-1.5 rounded-[6px] border font-mono text-[10.5px] cursor-pointer ${
+                      (methodDetail || 'Visa 1111') === preset
+                        ? 'border-[#0B5ED7] bg-[#0B5ED7]/10 text-[#072654] dark:text-sky-300'
+                        : 'border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {method === 'netbanking' && (
+              <select
+                value={methodDetail || 'HDFC Bank'}
+                onChange={(e) => setMethodDetail(e.target.value)}
+                aria-label="Select bank"
+                className="w-full rounded-[7px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-2.5 py-1.5 font-body text-[12px] text-light-on-surface dark:text-dark-on-surface"
+              >
+                {['HDFC Bank', 'ICICI Bank', 'State Bank of India', 'Axis Bank', 'Kotak Mahindra'].map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {method === 'wallet' && (
+              <select
+                value={methodDetail || 'Amazon Pay'}
+                onChange={(e) => setMethodDetail(e.target.value)}
+                aria-label="Select wallet"
+                className="w-full rounded-[7px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-2.5 py-1.5 font-body text-[12px] text-light-on-surface dark:text-dark-on-surface"
+              >
+                {['Amazon Pay', 'Mobikwik', 'Freecharge', 'PhonePe Wallet'].map((w) => (
+                  <option key={w} value={w}>
+                    {w}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <label className="flex flex-col gap-1">
+              <span className="font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                Mobile number for 6-digit OTP *
+              </span>
+              <input
+                type="tel"
+                value={phoneNumber}
+                onChange={(e) => setPhoneNumber(e.target.value)}
+                placeholder="+91 98765 43210"
+                className="w-full rounded-[7px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-2.5 py-1.5 font-mono text-[12px] text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-[#0B5ED7]/35"
+              />
+            </label>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSendOtp()}
+              className="w-full h-9 rounded-[8px] bg-[#0B5ED7] hover:bg-[#094DB2] disabled:opacity-55 text-white font-label text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                sms
+              </span>
+              <span>{busy ? 'Sending OTP…' : 'Send 6-Digit OTP'}</span>
+            </button>
+          </>
+        )}
+
+        {card.step === 'otp_sent' && (
+          <>
+            <div className="rounded-[8px] border border-[#0B5ED7]/25 bg-[#0B5ED7]/6 px-3 py-2 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#0B5ED7]">
+                    {card.deliveryChannel === 'sms_live' ? 'LIVE SMS SENT' : 'DEMO SMS SENT'}
+                  </span>
+                  <span className="font-mono text-[10px] text-light-outline dark:text-dark-outline tabular-nums">
+                    · {formatTimer(secondsLeft)}
+                  </span>
+                </div>
+                <p className="font-body text-[12px] text-light-on-surface dark:text-dark-on-surface mt-0.5">
+                  OTP sent to <span className="font-mono font-semibold">{card.phoneNumber || card.maskedPhone}</span>
+                </p>
+                {card.method === 'upi' && card.upiId && (
+                  <p className="font-mono text-[10.5px] text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">
+                    UPI: {card.upiId}
+                  </p>
+                )}
+              </div>
+              {card.demoSmsPreview && onSmsPreview && (
+                <button
+                  type="button"
+                  onClick={() => onSmsPreview(card.demoSmsPreview!)}
+                  className="px-2 py-1 rounded-[6px] border border-[#0B5ED7]/30 bg-white dark:bg-dark-surface font-label text-[10.5px] text-[#0B5ED7] hover:bg-[#0B5ED7]/10 cursor-pointer shrink-0"
+                >
+                  View SMS
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={otpInput}
+                onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && otpInput.length === 6 && !busy) {
+                    void handleVerifyOtp();
+                  }
+                }}
+                placeholder="• • • • • •"
+                aria-label="Enter 6-digit OTP"
+                className="flex-1 h-10 rounded-[8px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-3 font-mono text-[16px] tracking-[0.35em] text-center text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-[#0B5ED7]/40"
+              />
+              <button
+                type="button"
+                disabled={busy || otpInput.length !== 6}
+                onClick={() => void handleVerifyOtp()}
+                className="h-10 px-4 rounded-[8px] bg-[#0B5ED7] hover:bg-[#094DB2] disabled:opacity-50 text-white font-label text-[12px] font-medium cursor-pointer shrink-0 transition-colors"
+              >
+                {busy ? 'Verifying…' : `Verify & Pay`}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSendOtp()}
+                className="font-label text-[#0B5ED7] hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                Resend OTP
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setLocalError(null);
+                  onUpdateCard({ ...card, step: 'details', errorMessage: undefined });
+                }}
+                className="font-label hover:underline cursor-pointer"
+              >
+                Change number
+              </button>
+            </div>
+
+            <p className="font-body text-[10.5px] text-light-outline dark:text-dark-outline">
+              You can also speak the 6-digit OTP aloud or type it directly in chat.
+            </p>
+          </>
+        )}
+
+        {card.step === 'paid' && (
+          <>
+            <div className="rounded-[8px] border border-emerald-500/35 bg-emerald-500/10 px-3 py-2.5 flex items-center gap-2.5">
+              <span className="material-symbols-outlined text-[22px] text-emerald-600 dark:text-emerald-400 shrink-0">
+                verified
+              </span>
+              <div className="min-w-0">
+                <p className="font-title text-[12.5px] font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  OTP Verified · Payment Successful
+                </p>
+                <p className="font-body text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Authorized via {card.maskedPhone || card.phoneNumber} · HMAC-SHA256 checked
+                </p>
+              </div>
+            </div>
+            <dl className="text-[11px] divide-y divide-light-outline-variant dark:divide-dark-outline-variant rounded-[8px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface">
+              <div className="px-3 py-1.5 flex justify-between gap-2">
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">Payment ID</dt>
+                <dd className="font-mono text-light-on-surface dark:text-dark-on-surface">{card.razorpayPaymentId || '—'}</dd>
+              </div>
+              <div className="px-3 py-1.5 flex justify-between gap-2">
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">UTR Ref</dt>
+                <dd className="font-mono text-light-on-surface dark:text-dark-on-surface">{card.utrRef || '—'}</dd>
+              </div>
+              <div className="px-3 py-1.5 flex justify-between gap-2">
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">Method</dt>
+                <dd className="font-body text-light-on-surface dark:text-dark-on-surface truncate">
+                  {card.methodDetail || card.method.toUpperCase()}
+                </dd>
+              </div>
+            </dl>
+            <button
+              type="button"
+              onClick={() => void copyReceipt()}
+              className="w-full h-8 rounded-[7px] border border-light-outline-variant dark:border-dark-outline-variant font-label text-[11.5px] text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container cursor-pointer"
+            >
+              Copy payment receipt
+            </button>
+          </>
+        )}
+
+        {card.step === 'failed' && (
+          <div className="flex flex-col gap-2">
+            <p className="font-body text-[12px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              No invoice was settled and zero amount was charged.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalError(null);
+                onUpdateCard({ ...card, step: 'details', errorMessage: undefined });
+              }}
+              className="w-full h-8 rounded-[7px] bg-[#0B5ED7] text-white font-label text-[12px] cursor-pointer"
+            >
+              Retry with another UPI / method
+            </button>
+          </div>
+        )}
+
+        {onOpenRazorpayOrder && card.step !== 'paid' && (
+          <button
+            type="button"
+            onClick={() => onOpenRazorpayOrder(card.orderId)}
+            className="w-full pt-1.5 border-t border-light-outline-variant dark:border-dark-outline-variant font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-[#0B5ED7] inline-flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+              open_in_new
+            </span>
+            <span>Open full Razorpay QR &amp; checkout URL</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
 }

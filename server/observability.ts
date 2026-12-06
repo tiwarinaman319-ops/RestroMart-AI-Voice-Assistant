@@ -123,6 +123,7 @@ export function detectFalseConfirmation(replyText: string, turnTraces: ToolTrace
     'broadcast_sos_poll',
     'accept_sos_bid',
     'prepare_khata_settlement',
+    'verify_payment_otp',
     'escalate_to_human',
     'create_support_ticket',
   ]);

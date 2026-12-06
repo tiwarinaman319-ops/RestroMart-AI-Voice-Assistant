@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import type {
+  DemoSmsPreview,
   PaymentGatewayMode,
   PaymentMethodKind,
   PaymentOrderRecord,
+  PaymentOtpDeliveryChannel,
   PaymentTxStatus,
   RazorpayStatusInfo,
 } from '../src/types/procurement.ts';
@@ -11,7 +13,36 @@ import { getNeonSql } from './neonDb.ts';
 const ORDER_ID_RE = /^order_[A-Za-z0-9]{6,40}$/;
 const PAYMENT_ID_RE = /^pay_[A-Za-z0-9]{6,48}$/;
 const HEX_SIG_RE = /^[a-f0-9]{64}$/i;
+const CHALLENGE_ID_RE = /^otp_[a-f0-9]{12,32}$/i;
+const E164_PHONE_RE = /^\+[1-9]\d{9,14}$/;
+const UPI_ID_RE = /^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9]{2,32}$/;
 const VALID_METHODS = new Set<PaymentMethodKind>(['upi', 'card', 'netbanking', 'wallet']);
+
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_PHONE_RATE_LIMIT = 8;
+const OTP_PHONE_RATE_WINDOW_MS = 10 * 60 * 1000;
+
+interface StoredOtpChallenge {
+  challengeId: string;
+  orderId: string;
+  buyerId: string;
+  toPhoneE164: string;
+  maskedPhone: string;
+  method: PaymentMethodKind;
+  upiId?: string;
+  methodDetail?: string;
+  salt: string;
+  otpHash: string;
+  deliveryChannel: PaymentOtpDeliveryChannel;
+  smsSender: string;
+  attemptsUsed: number;
+  maxAttempts: number;
+  consumed: boolean;
+  locked: boolean;
+  createdAt: number;
+  expiresAt: number;
+}
 
 const DEFAULT_APP_URL =
   'https://ais-dev-4b67zqqbrot5yu6jphuhfn-804619914481.asia-northeast1.run.app';
@@ -34,6 +65,16 @@ function getAppBaseUrl(): string {
     } catch {
       // fall through
     }
+  }
+  const vercelHost = (
+    process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+    process.env.VERCEL_URL ||
+    ''
+  )
+    .trim()
+    .replace(/^https?:\/\//i, '');
+  if (vercelHost && /^[a-zA-Z0-9.-]+$/.test(vercelHost)) {
+    return `https://${vercelHost}`;
   }
   return DEFAULT_APP_URL;
 }
@@ -88,6 +129,58 @@ function sanitizeMethodLabel(method: PaymentMethodKind, rawDetail?: string): str
   return `Wallet · ${(cleaned || 'Amazon Pay').slice(0, 40)}`;
 }
 
+/**
+ * Normalizes Indian 10-digit mobile numbers (e.g. 9876543210, 09876543210, 919876543210)
+ * or international E.164 numbers (+14155550123) into strict E.164 format.
+ */
+export function normalizePhoneNumber(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/[\s\-().]/g, '');
+  if (!trimmed) return null;
+  if (trimmed.startsWith('+')) {
+    return E164_PHONE_RE.test(trimmed) ? trimmed : null;
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  if (/^[6-9]\d{9}$/.test(digits)) {
+    return `+91${digits}`;
+  }
+  if (/^0[6-9]\d{9}$/.test(digits)) {
+    return `+91${digits.slice(1)}`;
+  }
+  if (/^91[6-9]\d{9}$/.test(digits)) {
+    return `+${digits}`;
+  }
+  if (/^[1-9]\d{10,14}$/.test(digits)) {
+    return `+${digits}`;
+  }
+  return null;
+}
+
+export function formatDisplayPhone(e164: string): string {
+  if (e164.startsWith('+91') && e164.length === 13) {
+    return `+91 ${e164.slice(3, 8)} ${e164.slice(8)}`;
+  }
+  return e164;
+}
+
+export function maskPhoneNumber(e164: string): string {
+  if (e164.startsWith('+91') && e164.length === 13) {
+    return `+91 ${e164.slice(3, 5)}•••••${e164.slice(10)}`;
+  }
+  const tail = e164.slice(-3);
+  const head = e164.slice(0, Math.min(4, e164.length - 3));
+  return `${head}••••${tail}`;
+}
+
+export function isValidUpiId(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  return UPI_ID_RE.test(raw.trim());
+}
+
+function hashOtp(salt: string, otp: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${otp}`).digest('hex');
+}
+
 function rowToStoredTx(row: Record<string, unknown>): StoredPaymentTx {
   return {
     orderId: String(row.order_id),
@@ -125,6 +218,8 @@ function rowToStoredTx(row: Record<string, unknown>): StoredPaymentTx {
 class RazorpayPaymentService {
   private memOrders = new Map<string, StoredPaymentTx>();
   private demoNonces = new Map<string, { hash: string; expiresAt: number }>();
+  private otpChallenges = new Map<string, StoredOtpChallenge>();
+  private phoneOtpTimestamps = new Map<string, number[]>();
 
   public async init(): Promise<void> {
     const sql = getNeonSql();
@@ -173,9 +268,95 @@ class RazorpayPaymentService {
     return { keyId, keySecret };
   }
 
+  private getTwilioCredentials(): {
+    accountSid: string;
+    authToken: string;
+    fromNumber: string;
+  } | null {
+    const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim() || '';
+    const authToken = process.env.TWILIO_AUTH_TOKEN?.trim() || '';
+    const fromNumber = process.env.TWILIO_FROM_NUMBER?.trim() || '';
+    if (!accountSid || !authToken || !fromNumber) return null;
+    if (!accountSid.startsWith('AC') || !fromNumber.startsWith('+')) return null;
+    return { accountSid, authToken, fromNumber };
+  }
+
+  public isSmsLiveConfigured(): boolean {
+    return this.getTwilioCredentials() !== null;
+  }
+
+  private async dispatchSmsViaTwilio(
+    toE164: string,
+    body: string,
+  ): Promise<{ sent: boolean; providerSid?: string; error?: string }> {
+    const twilio = this.getTwilioCredentials();
+    if (!twilio) {
+      return { sent: false, error: 'Twilio not configured' };
+    }
+    // Hardcoded allowlisted Twilio Messages REST API endpoint
+    const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilio.accountSid)}/Messages.json`;
+    const authHeader = `Basic ${Buffer.from(`${twilio.accountSid}:${twilio.authToken}`).toString('base64')}`;
+    const form = new URLSearchParams({
+      To: toE164,
+      From: twilio.fromNumber,
+      Body: body,
+    });
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(8000),
+      });
+      const json = (await res.json().catch(() => ({}))) as { sid?: string; message?: string };
+      if (!res.ok) {
+        return {
+          sent: false,
+          error: sanitizeText(json.message, `SMS gateway error (${res.status})`, 160),
+        };
+      }
+      return { sent: true, providerSid: json.sid };
+    } catch (err) {
+      console.error('[payments/otp] Twilio SMS dispatch error:', err);
+      return { sent: false, error: 'SMS gateway timed out while sending OTP.' };
+    }
+  }
+
+  private pruneOtpChallenges(): void {
+    const now = Date.now();
+    for (const [id, ch] of this.otpChallenges.entries()) {
+      if (ch.expiresAt + 10 * 60 * 1000 <= now) {
+        this.otpChallenges.delete(id);
+      }
+    }
+    for (const [phone, stamps] of this.phoneOtpTimestamps.entries()) {
+      const kept = stamps.filter((t) => now - t < OTP_PHONE_RATE_WINDOW_MS);
+      if (kept.length === 0) this.phoneOtpTimestamps.delete(phone);
+      else this.phoneOtpTimestamps.set(phone, kept);
+    }
+  }
+
+  private checkPhoneRateLimit(e164: string): boolean {
+    const now = Date.now();
+    const recent = (this.phoneOtpTimestamps.get(e164) || []).filter(
+      (t) => now - t < OTP_PHONE_RATE_WINDOW_MS,
+    );
+    if (recent.length >= OTP_PHONE_RATE_LIMIT) {
+      this.phoneOtpTimestamps.set(e164, recent);
+      return false;
+    }
+    recent.push(now);
+    this.phoneOtpTimestamps.set(e164, recent);
+    return true;
+  }
+
   public getStatus(): RazorpayStatusInfo {
     const creds = this.getRazorpayCredentials();
     const appBaseUrl = getAppBaseUrl();
+    const smsOtpMode = this.isSmsLiveConfigured() ? 'twilio_live' : 'sandbox_demo';
     if (creds) {
       return {
         liveSdkConfigured: true,
@@ -183,6 +364,7 @@ class RazorpayPaymentService {
         isTestKey: creds.keyId.startsWith('rzp_test_'),
         keyIdPrefix: `${creds.keyId.slice(0, 12)}…`,
         appBaseUrl,
+        smsOtpMode,
       };
     }
     return {
@@ -190,6 +372,7 @@ class RazorpayPaymentService {
       mode: 'demo',
       isTestKey: true,
       appBaseUrl,
+      smsOtpMode,
     };
   }
 
@@ -287,6 +470,7 @@ class RazorpayPaymentService {
           method_label = EXCLUDED.method_label,
           utr_ref = EXCLUDED.utr_ref,
           failure_reason = EXCLUDED.failure_reason,
+          customer_phone = EXCLUDED.customer_phone,
           paid_at = EXCLUDED.paid_at
       `;
     }
@@ -545,6 +729,369 @@ class RazorpayPaymentService {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, safeLimit)
       .map((t) => this.toPublicOrder(t, false));
+  }
+
+  public async findLatestPendingOrderForBuyer(buyerId: string): Promise<PaymentOrderRecord | null> {
+    const list = await this.listTransactions(buyerId, 10);
+    const pending = list.find((t) => t.status !== 'paid');
+    if (!pending) return null;
+    return this.getOrderForCheckout(pending.orderId, false);
+  }
+
+  public async sendPaymentOtp(params: {
+    orderId: string;
+    buyerId?: string;
+    phoneNumber: string;
+    method?: string;
+    upiId?: string;
+    methodDetail?: string;
+  }): Promise<
+    | {
+        ok: true;
+        challengeId: string;
+        order: PaymentOrderRecord;
+        toPhone: string;
+        toPhoneE164: string;
+        maskedPhone: string;
+        method: PaymentMethodKind;
+        upiId?: string;
+        methodDetail?: string;
+        deliveryChannel: PaymentOtpDeliveryChannel;
+        expiresInSecs: number;
+        smsSender: string;
+        demoSmsPreview?: DemoSmsPreview;
+      }
+    | { ok: false; status: number; error: string }
+  > {
+    this.pruneOtpChallenges();
+    if (!ORDER_ID_RE.test(params.orderId)) {
+      return { ok: false, status: 400, error: 'Invalid payment order ID.' };
+    }
+    const tx = await this.findTx(params.orderId);
+    if (!tx) {
+      return { ok: false, status: 404, error: 'Payment order not found.' };
+    }
+    if (params.buyerId && tx.buyerId !== params.buyerId) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Access denied: payment order belongs to another buyer account.',
+      };
+    }
+    if (tx.status === 'paid') {
+      return {
+        ok: false,
+        status: 409,
+        error: `Order ${tx.orderId} is already paid (${tx.utrRef || tx.razorpayPaymentId}).`,
+      };
+    }
+
+    const toPhoneE164 = normalizePhoneNumber(params.phoneNumber);
+    if (!toPhoneE164) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Please enter a valid 10-digit Indian mobile number (e.g. 9876543210) or international number with country code (e.g. +919876543210).',
+      };
+    }
+
+    const method = sanitizeMethod(params.method || tx.method || 'upi');
+    const cleanUpi = typeof params.upiId === 'string' ? params.upiId.trim().slice(0, 80) : '';
+    if (method === 'upi' && cleanUpi && !isValidUpiId(cleanUpi)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Invalid UPI ID format. Use a valid handle such as name@okaxis, 9876543210@ybl, or success@razorpay.',
+      };
+    }
+    const effectiveUpi =
+      method === 'upi'
+        ? cleanUpi || `${toPhoneE164.replace(/^\+91/, '').replace(/\D/g, '')}@upi`
+        : undefined;
+    const effectiveDetail =
+      method === 'upi'
+        ? effectiveUpi
+        : sanitizeText(params.methodDetail, method === 'card' ? 'Visa 1111' : method === 'netbanking' ? 'HDFC Bank' : 'Amazon Pay', 60);
+
+    if (!this.checkPhoneRateLimit(toPhoneE164)) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many OTP requests for this phone number. Please wait a few minutes before retrying.',
+      };
+    }
+
+    // Supersede any existing active OTP challenge for the same order
+    for (const ch of this.otpChallenges.values()) {
+      if (ch.orderId === tx.orderId && !ch.consumed) {
+        ch.consumed = true;
+      }
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const salt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashOtp(salt, otp);
+    const challengeId = `otp_${crypto.randomBytes(8).toString('hex')}`;
+    const maskedPhone = maskPhoneNumber(toPhoneE164);
+    const displayPhone = formatDisplayPhone(toPhoneE164);
+    const smsSender = 'RM-RAZORPAY';
+    const methodShort =
+      method === 'upi'
+        ? `UPI (${effectiveUpi})`
+        : method === 'card'
+        ? 'Card'
+        : method === 'netbanking'
+        ? 'Netbanking'
+        : 'Wallet';
+    const smsBody = `${smsSender}: ${otp} is your OTP to authorize ₹${tx.amountInr.toLocaleString('en-IN')} ${methodShort} payment to ${tx.vendorName} on RestroMart AI. Valid for 5 mins. Do not share.`;
+
+    let deliveryChannel: PaymentOtpDeliveryChannel = 'sandbox_demo';
+    if (this.isSmsLiveConfigured()) {
+      const sent = await this.dispatchSmsViaTwilio(toPhoneE164, smsBody);
+      if (!sent.sent) {
+        return {
+          ok: false,
+          status: 502,
+          error: `Could not send live SMS OTP to ${displayPhone}: ${sent.error || 'gateway rejected request'}.`,
+        };
+      }
+      deliveryChannel = 'sms_live';
+    }
+
+    const now = Date.now();
+    this.otpChallenges.set(challengeId, {
+      challengeId,
+      orderId: tx.orderId,
+      buyerId: tx.buyerId,
+      toPhoneE164,
+      maskedPhone,
+      method,
+      upiId: effectiveUpi,
+      methodDetail: effectiveDetail,
+      salt,
+      otpHash,
+      deliveryChannel,
+      smsSender,
+      attemptsUsed: 0,
+      maxAttempts: OTP_MAX_ATTEMPTS,
+      consumed: false,
+      locked: false,
+      createdAt: now,
+      expiresAt: now + OTP_TTL_MS,
+    });
+
+    tx.customerPhone = toPhoneE164;
+    tx.method = method;
+    tx.methodLabel = sanitizeMethodLabel(method, effectiveDetail);
+    await this.saveTx(tx);
+
+    const demoSmsPreview: DemoSmsPreview | undefined =
+      deliveryChannel === 'sandbox_demo'
+        ? {
+            id: challengeId,
+            sender: smsSender,
+            toPhone: displayPhone,
+            maskedPhone,
+            body: smsBody,
+            otp,
+            orderId: tx.orderId,
+            amountInr: tx.amountInr,
+            method,
+            upiId: effectiveUpi,
+            sentAt: new Date(now).toISOString(),
+            expiresInSecs: Math.round(OTP_TTL_MS / 1000),
+          }
+        : undefined;
+
+    return {
+      ok: true,
+      challengeId,
+      order: this.toPublicOrder(tx, true),
+      toPhone: displayPhone,
+      toPhoneE164,
+      maskedPhone,
+      method,
+      upiId: effectiveUpi,
+      methodDetail: effectiveDetail,
+      deliveryChannel,
+      expiresInSecs: Math.round(OTP_TTL_MS / 1000),
+      smsSender,
+      ...(demoSmsPreview ? { demoSmsPreview } : {}),
+    };
+  }
+
+  public async verifyPaymentOtpAndCapture(params: {
+    orderId: string;
+    buyerId?: string;
+    challengeId?: string;
+    otp: string;
+  }): Promise<
+    | {
+        ok: true;
+        confirmed: boolean;
+        alreadyPaid: boolean;
+        order: PaymentOrderRecord;
+        maskedPhone: string;
+        toPhone: string;
+        deliveryChannel: PaymentOtpDeliveryChannel;
+      }
+    | {
+        ok: false;
+        status: number;
+        error: string;
+        attemptsLeft?: number;
+        locked?: boolean;
+      }
+  > {
+    this.pruneOtpChallenges();
+    if (!ORDER_ID_RE.test(params.orderId)) {
+      return { ok: false, status: 400, error: 'Invalid payment order ID.' };
+    }
+    const tx = await this.findTx(params.orderId);
+    if (!tx) {
+      return { ok: false, status: 404, error: 'Payment order not found.' };
+    }
+    if (params.buyerId && tx.buyerId !== params.buyerId) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Access denied: payment order belongs to another buyer account.',
+      };
+    }
+
+    const cleanOtp = typeof params.otp === 'string' ? params.otp.replace(/[\s\-.,]/g, '') : '';
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Please enter the exact 6-digit numeric OTP sent to your mobile number.',
+      };
+    }
+
+    let challenge: StoredOtpChallenge | undefined;
+    if (params.challengeId && CHALLENGE_ID_RE.test(params.challengeId.trim())) {
+      const candidate = this.otpChallenges.get(params.challengeId.trim());
+      if (candidate && candidate.orderId === tx.orderId) {
+        challenge = candidate;
+      }
+    } else {
+      // Lookup latest active challenge for this order (convenient for voice callers)
+      const candidates = Array.from(this.otpChallenges.values())
+        .filter((c) => c.orderId === tx.orderId && !c.consumed)
+        .sort((a, b) => b.createdAt - a.createdAt);
+      challenge = candidates[0];
+    }
+
+    if (!challenge || challenge.consumed) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'OTP has already been used or no active OTP exists for this order. Request a new OTP to continue.',
+      };
+    }
+    if (challenge.expiresAt <= Date.now()) {
+      challenge.consumed = true;
+      return {
+        ok: false,
+        status: 401,
+        error: 'This OTP has expired after 5 minutes. Please request a fresh OTP.',
+      };
+    }
+    if (challenge.locked || challenge.attemptsUsed >= challenge.maxAttempts) {
+      challenge.locked = true;
+      return {
+        ok: false,
+        status: 429,
+        attemptsLeft: 0,
+        locked: true,
+        error: 'Too many incorrect OTP attempts. This OTP is locked — please request a new OTP.',
+      };
+    }
+
+    const candidateHash = hashOtp(challenge.salt, cleanOtp);
+    const matched = safeTimingEqualHex(challenge.otpHash, candidateHash);
+    if (!matched) {
+      challenge.attemptsUsed += 1;
+      const attemptsLeft = Math.max(0, challenge.maxAttempts - challenge.attemptsUsed);
+      if (attemptsLeft === 0) {
+        challenge.locked = true;
+      }
+      return {
+        ok: false,
+        status: attemptsLeft === 0 ? 429 : 401,
+        attemptsLeft,
+        locked: attemptsLeft === 0,
+        error:
+          attemptsLeft === 0
+            ? 'Incorrect OTP. Maximum 5 attempts reached — please request a new OTP.'
+            : `Incorrect OTP. ${attemptsLeft} attempt${attemptsLeft === 1 ? '' : 's'} remaining.`,
+      };
+    }
+
+    // Consume immediately to prevent replay
+    challenge.consumed = true;
+
+    if (tx.status === 'paid') {
+      return {
+        ok: true,
+        confirmed: true,
+        alreadyPaid: true,
+        order: this.toPublicOrder(tx, false),
+        maskedPhone: challenge.maskedPhone,
+        toPhone: formatDisplayPhone(challenge.toPhoneE164),
+        deliveryChannel: challenge.deliveryChannel,
+      };
+    }
+
+    const method = challenge.method;
+    const methodLabel = sanitizeMethodLabel(method, challenge.methodDetail || challenge.upiId);
+
+    // Support Razorpay sandbox failure VPA test case even after OTP verification
+    if (method === 'upi' && challenge.upiId?.toLowerCase() === 'failure@razorpay') {
+      tx.status = 'failed';
+      tx.method = method;
+      tx.methodLabel = methodLabel;
+      tx.signatureVerified = false;
+      tx.failureReason =
+        'Simulated bank decline for failure@razorpay after OTP check. No invoice settled and zero amount charged.';
+      await this.saveTx(tx);
+      return {
+        ok: true,
+        confirmed: false,
+        alreadyPaid: false,
+        order: this.toPublicOrder(tx, true),
+        maskedPhone: challenge.maskedPhone,
+        toPhone: formatDisplayPhone(challenge.toPhoneE164),
+        deliveryChannel: challenge.deliveryChannel,
+      };
+    }
+
+    const paymentId = `pay_demo${crypto.randomBytes(6).toString('hex')}`;
+    const generatedSig = computeRazorpayHmac(tx.orderId, paymentId, DEMO_HMAC_SECRET);
+    const utrRef = `UTR${crypto.randomInt(100000, 999999)}${crypto.randomInt(100000, 999999)}`;
+
+    tx.status = 'paid';
+    tx.razorpayPaymentId = paymentId;
+    tx.razorpaySignature = generatedSig;
+    tx.signatureVerified = true;
+    tx.method = method;
+    tx.methodLabel = methodLabel;
+    tx.utrRef = utrRef;
+    tx.customerPhone = challenge.toPhoneE164;
+    tx.failureReason = undefined;
+    tx.paidAt = new Date().toISOString();
+
+    await this.saveTx(tx);
+    return {
+      ok: true,
+      confirmed: true,
+      alreadyPaid: false,
+      order: this.toPublicOrder(tx, false),
+      maskedPhone: challenge.maskedPhone,
+      toPhone: formatDisplayPhone(challenge.toPhoneE164),
+      deliveryChannel: challenge.deliveryChannel,
+    };
   }
 }
 

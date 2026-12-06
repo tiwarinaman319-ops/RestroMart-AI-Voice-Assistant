@@ -4,9 +4,9 @@
 @theme {
   /* Core brand & semantic colors from Stitch design */
   --color-accent: #9E6240;
-  --color-orb-deep: #2D1F1B;
-  --color-orb-mid: #6B4A3C;
-  --color-orb-glow: #D98245;
+  --color-orb-deep: #0B1F3A;
+  --color-orb-mid: #1E4D8C;
+  --color-orb-glow: #38BDF8;
   --color-status-online: #16A34A;
   --color-architect-blue: #0284C7;
   --color-stage-bg: #F4F5F7;
@@ -169,17 +169,18 @@
 
 .voice-orb {
   background:
-    radial-gradient(circle at 72% 72%, rgba(217, 130, 69, 0.85) 0%, rgba(158, 98, 64, 0.25) 38%, transparent 65%),
-    radial-gradient(circle at 30% 25%, rgba(107, 74, 60, 0.7) 0%, rgba(45, 31, 27, 0.95) 70%),
-    #2D1F1B;
+    radial-gradient(circle at 72% 72%, rgba(56, 189, 248, 0.9) 0%, rgba(37, 99, 235, 0.42) 38%, transparent 66%),
+    radial-gradient(circle at 30% 25%, rgba(30, 77, 140, 0.85) 0%, rgba(11, 31, 58, 0.96) 70%),
+    #0B1F3A;
   box-shadow:
-    inset -12px -16px 36px rgba(217, 130, 69, 0.32),
-    inset 10px 14px 28px rgba(255, 255, 255, 0.08);
+    inset -12px -16px 36px rgba(56, 189, 248, 0.36),
+    inset 10px 14px 28px rgba(255, 255, 255, 0.12),
+    0 18px 42px -18px rgba(14, 74, 158, 0.38);
   will-change: transform;
 }
 
 .voice-orb-glow-layer {
-  background: radial-gradient(circle at 70% 70%, rgba(217, 130, 69, 0.92) 0%, rgba(158, 98, 64, 0.4) 44%, transparent 72%);
+  background: radial-gradient(circle at 70% 70%, rgba(56, 189, 248, 0.95) 0%, rgba(14, 165, 233, 0.48) 44%, transparent 72%);
   will-change: opacity, transform;
 }
 

@@ -336,6 +336,51 @@ export interface BookingsListCardData {
   bookings: DeliveryBooking[];
 }
 
+export interface DemoSmsPreview {
+  id: string;
+  sender: string;
+  toPhone: string;
+  maskedPhone: string;
+  body: string;
+  otp: string;
+  orderId: string;
+  amountInr: number;
+  method: PaymentMethodKind;
+  upiId?: string;
+  sentAt: string;
+  expiresInSecs: number;
+}
+
+export type PaymentOtpDeliveryChannel = 'sms_live' | 'sandbox_demo';
+
+export interface PaymentOtpCardData {
+  kind: 'payment_otp';
+  orderId: string;
+  invoiceId?: string;
+  vendorName: string;
+  vendorUpi: string;
+  description: string;
+  amountInr: number;
+  method: PaymentMethodKind;
+  upiId?: string;
+  methodDetail?: string;
+  phoneNumber?: string;
+  maskedPhone?: string;
+  step: 'details' | 'otp_sent' | 'paid' | 'failed';
+  challengeId?: string;
+  deliveryChannel?: PaymentOtpDeliveryChannel;
+  expiresInSecs?: number;
+  attemptsLeft?: number;
+  smsSender?: string;
+  demoSmsPreview?: DemoSmsPreview;
+  razorpayPaymentId?: string;
+  utrRef?: string;
+  signatureVerified?: boolean;
+  paidAt?: string;
+  paymentUrl?: string;
+  errorMessage?: string;
+}
+
 export type InlineCardData =
   | SosPollCardData
   | MandiRatesCardData
@@ -350,7 +395,8 @@ export type InlineCardData =
   | McpResultCardData
   | TicketsListCardData
   | PollsListCardData
-  | BookingsListCardData;
+  | BookingsListCardData
+  | PaymentOtpCardData;
 
 export interface ChatMessage {
   id: string;
@@ -672,6 +718,7 @@ export interface RazorpayStatusInfo {
   isTestKey: boolean;
   keyIdPrefix?: string;
   appBaseUrl: string;
+  smsOtpMode: 'twilio_live' | 'sandbox_demo';
 }
 
 export const CORRIDORS: CorridorConfig[] = [

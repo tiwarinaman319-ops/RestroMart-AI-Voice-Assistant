@@ -1112,6 +1112,16 @@ class AuthAndVendorService {
         // fall through
       }
     }
+    const vercelHost = (
+      process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+      process.env.VERCEL_URL ||
+      ''
+    )
+      .trim()
+      .replace(/^https?:\/\//i, '');
+    if (vercelHost && /^[a-zA-Z0-9.-]+$/.test(vercelHost)) {
+      return `https://${vercelHost}/api/auth/google/callback`;
+    }
     return DEFAULT_DEV_CALLBACK;
   }
 

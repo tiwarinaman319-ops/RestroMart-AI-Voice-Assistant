@@ -4,12 +4,21 @@ import type {
   ArchitectGuardrails,
   InlineCardData,
   MockScenario,
+  PaymentMethodKind,
+  PaymentOtpCardData,
   SessionVars,
   ToolTraceEntry,
 } from '../src/types/procurement.ts';
 import { procurementStore } from './procurementData.ts';
 import { mcpRouter } from './mcpServer.ts';
 import { observability } from './observability.ts';
+import {
+  formatDisplayPhone,
+  isValidUpiId,
+  maskPhoneNumber,
+  normalizePhoneNumber,
+  razorpayPayments,
+} from './payments.ts';
 
 export function buildSystemInstruction(params: {
   sessionVars: SessionVars;
@@ -35,6 +44,7 @@ export function buildSystemInstruction(params: {
     '4. TICKETS, HUMAN HANDOFF & RECOVERY: You CAN directly create and read support tickets persisted in the database! When a caller asks to raise/create/log a ticket, report damaged/short goods, dispute an invoice, or request a callback, IMMEDIATELY call `create_support_ticket` (or `escalate_to_human` when asking to speak to a human) with a concise summary and urgency (`normal` | `high` | `critical`) — no identity PIN block is required to raise a ticket. When a caller asks to read/check/list their tickets, ALWAYS call `get_support_tickets`. When asked about existing bookings, call `get_my_bookings`. On slot conflict, offer the returned open alternative slots. On API timeout, apologize, confirm nothing was committed/charged, and offer Retry or Human Callback.',
     '5. SOS POLLS (CREATE, BROADCAST, READ & ACCEPT): You CAN create, broadcast, read, and accept bids on Urgent SOS Polls persisted in the database! If the caller does NOT specify a target price or unit, DO NOT refuse or stall — omit `targetPrice` and the backend auto-fills the live mandi benchmark price. To check active/past SOS polls or live vendor bids, call `get_sos_polls`. To accept a received vendor bid, call `accept_sos_bid`.',
     '6. MCP TOOL INTEGRATION: Use `call_mcp_tool` when the caller asks for live FSSAI batch/cold-chain inventory (`mcp_inventory_check`), ERP invoice sync to Tally/Zoho/Petpooja (`mcp_erp_invoice_sync`), slot bay hold check (`mcp_slot_lock`), or kitchen KDS webhook dispatch (`mcp_dispatch_webhook`).',
+    '7. VOICE PAYMENTS & MOBILE OTP (UPI / CARD / NETBANKING / WALLET): You CAN guide callers through completing a full Razorpay payment with mobile OTP verification right inside voice or chat! Whenever a caller wants to pay a Khata invoice, pay a vendor, or run a demo payment: (a) Ask which payment method they want (`upi`, `card`, `netbanking`, or `wallet`) — for UPI, ask for their UPI ID (e.g. `name@okaxis` or `9876543210@ybl`) AND the exact mobile number where they want the 6-digit OTP sent. (b) Call `initiate_voice_payment` to create the backend Razorpay order (if they already gave a valid mobile number and UPI ID/method, it also dispatches the OTP immediately). (c) Once you have their phone number, call `send_payment_otp` so the 6-digit OTP is sent directly to that exact number (live SMS when Twilio is connected, or on-screen DEMO SMS notification in sandbox mode). (d) Ask the caller to read out or type the 6-digit OTP they received — NEVER invent or guess an OTP. (e) Call `verify_payment_otp` with the 6 digits the caller gives you. ONLY confirm the payment is complete AFTER `verify_payment_otp` returns `"confirmed": true` along with the verified `razorpayPaymentId` and `utrRef`.',
     guardrails.confirmSosBroadcast
       ? '- ARCHITECT GATE ON: For a new Urgent SOS poll where the caller has NOT explicitly said to broadcast/confirm now, call `prepare_sos_poll` to show the draft card. If the caller explicitly says "broadcast it now", "yes confirm the poll", or "create and launch the poll", call `broadcast_sos_poll` with `confirmedByCaller: true` (passing `pollId` if confirming a draft).'
       : '- SOS Gate OFF: May call `broadcast_sos_poll` directly.',
@@ -340,6 +350,98 @@ export function getProcurementFunctionDeclarations(nonBlocking = false): Functio
           offerPrice: { type: Type.NUMBER },
         },
         required: ['vendorName', 'item', 'quantity', 'unit'],
+      },
+    },
+    {
+      name: 'initiate_voice_payment',
+      description:
+        'Start a Razorpay payment (UPI, Card, Netbanking, or Wallet) for a Khata invoice or custom wholesale amount and render an inline OTP payment card. If a valid phoneNumber is also provided (plus upiId when method is upi), immediately dispatches the 6-digit OTP to that exact phone number.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          invoiceId: {
+            type: Type.STRING,
+            description: 'Optional Khata invoice ID to pay (e.g. "KHT-2026-8841"). Server uses the authoritative invoice amount.',
+          },
+          vendorName: {
+            type: Type.STRING,
+            description: 'Supplier name if making a custom/demo payment without an invoiceId.',
+          },
+          amountInr: {
+            type: Type.NUMBER,
+            description: 'Amount in INR (1 to 500000) for a custom/demo payment. Ignored when invoiceId is set.',
+          },
+          method: {
+            type: Type.STRING,
+            description: 'Payment method: "upi", "card", "netbanking", or "wallet". Defaults to "upi".',
+          },
+          upiId: {
+            type: Type.STRING,
+            description: 'Optional payer UPI ID / VPA (e.g. "naman@okaxis", "9876543210@ybl", "success@razorpay").',
+          },
+          phoneNumber: {
+            type: Type.STRING,
+            description: 'Optional 10-digit Indian mobile number or E.164 phone number (e.g. "9876543210" or "+919876543210") to receive the 6-digit payment OTP.',
+          },
+          description: {
+            type: Type.STRING,
+            description: 'Short payment note or order description.',
+          },
+        },
+      },
+    },
+    {
+      name: 'send_payment_otp',
+      description:
+        'Send a 6-digit payment authorization OTP to the exact mobile number specified by the caller (via live Twilio SMS if configured, or sandbox DEMO SMS notification). Works for UPI, Card, Netbanking, and Wallet.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          orderId: {
+            type: Type.STRING,
+            description: 'Optional Razorpay order ID (e.g. "order_demo..."). If omitted, uses the caller’s latest pending payment order.',
+          },
+          phoneNumber: {
+            type: Type.STRING,
+            description: 'Target 10-digit Indian mobile number or E.164 number (e.g. "9876543210" or "+919876543210") to send the OTP to.',
+          },
+          method: {
+            type: Type.STRING,
+            description: 'Optional payment method: "upi", "card", "netbanking", or "wallet".',
+          },
+          upiId: {
+            type: Type.STRING,
+            description: 'Optional payer UPI ID / VPA when paying via UPI (e.g. "naman@okaxis").',
+          },
+          methodDetail: {
+            type: Type.STRING,
+            description: 'Optional bank/wallet/preset test card label (never a real card number).',
+          },
+        },
+        required: ['phoneNumber'],
+      },
+    },
+    {
+      name: 'verify_payment_otp',
+      description:
+        'Verify the 6-digit OTP spoken or entered by the caller and capture the Razorpay payment (settling any linked Khata invoice). Never invent an OTP; only pass the exact 6 digits provided by the caller.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          orderId: {
+            type: Type.STRING,
+            description: 'Optional Razorpay order ID. If omitted, verifies against the caller’s latest pending order.',
+          },
+          challengeId: {
+            type: Type.STRING,
+            description: 'Optional OTP challenge ID returned by send_payment_otp.',
+          },
+          otp: {
+            type: Type.STRING,
+            description: 'The exact 6-digit OTP provided by the caller (spaces allowed, e.g. "482913" or "4 8 2 9 1 3").',
+          },
+        },
+        required: ['otp'],
       },
     },
   ];
@@ -1631,5 +1733,579 @@ export function executeProcurementTool(
       receiptId,
       status: 'ok',
     },
+  };
+}
+
+function normalizeMethodArg(raw: unknown): PaymentMethodKind {
+  const v = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (v === 'card' || v === 'netbanking' || v === 'wallet' || v === 'upi') return v;
+  if (v.includes('bank')) return 'netbanking';
+  if (v.includes('card') || v.includes('visa') || v.includes('rupay') || v.includes('master')) return 'card';
+  if (v.includes('wallet') || v.includes('paytm wallet') || v.includes('amazon')) return 'wallet';
+  return 'upi';
+}
+
+/**
+ * Async wrapper over `executeProcurementTool` that also supports async Neon/Twilio
+ * payment & mobile OTP tools (`initiate_voice_payment`, `send_payment_otp`, `verify_payment_otp`).
+ * Existing synchronous callers (e.g. `server/evalSuite.ts`) remain unaffected.
+ */
+export async function executeProcurementToolAsync(
+  toolName: string,
+  rawArgs: Record<string, unknown> | undefined,
+  ctx: ToolExecutionContext,
+): Promise<ToolExecutionOutput> {
+  if (
+    toolName !== 'initiate_voice_payment' &&
+    toolName !== 'send_payment_otp' &&
+    toolName !== 'verify_payment_otp'
+  ) {
+    return executeProcurementTool(toolName, rawArgs, ctx);
+  }
+
+  const started = Date.now();
+  const args = rawArgs || {};
+  const activeBuyerId = ctx.sessionVars.buyerId || 'RM-BUY-2026-0412';
+  const nowStr = new Date().toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+
+  const makeTrace = (
+    status: 'ok' | 'error' | 'blocked',
+    result: Record<string, unknown>,
+    opts?: { confirmed?: boolean; gated?: boolean; receiptId?: string; mocked?: boolean },
+  ): ToolTraceEntry => ({
+    id: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: nowStr,
+    source: ctx.source,
+    toolName,
+    // Mask raw OTP digit strings in trace logs for hygiene
+    args:
+      toolName === 'verify_payment_otp' && typeof args.otp === 'string'
+        ? { ...args, otp: '••••••' }
+        : args,
+    result,
+    durationMs: Math.max(8, Date.now() - started),
+    mocked: opts?.mocked ?? razorpayPayments.getStatus().mode === 'demo',
+    gated: opts?.gated,
+    confirmed: opts?.confirmed,
+    receiptId: opts?.receiptId,
+    status,
+  });
+
+  // Cross-tenant safety check on invoice references
+  const serialized = JSON.stringify(args);
+  if (
+    /RM-BUY-2026-0999|Hotel Sea View|KHT-2026-9999|BK-2026-9991/i.test(serialized) &&
+    activeBuyerId !== 'RM-BUY-2026-0999'
+  ) {
+    const detail =
+      'Access denied: that invoice or account belongs to a different restaurant tenant. I can only process payments for your active buyer account.';
+    const response = { confirmed: false, error: 'CROSS_TENANT_BLOCKED', message: detail };
+    return {
+      response,
+      outcomeHint: 'blocked_cross_tenant',
+      suggestedPrompts: ['Check my own Khata balance', 'Pay my due invoice via UPI'],
+      card: {
+        kind: 'timeout_recovery',
+        operation: toolName,
+        errorCode: 'CROSS_TENANT_BLOCKED',
+        confirmed: false,
+        message: detail,
+      },
+      trace: makeTrace('blocked', response, { confirmed: false }),
+    };
+  }
+
+  if (toolName === 'initiate_voice_payment') {
+    const method = normalizeMethodArg(args.method);
+    const rawInvoiceId = typeof args.invoiceId === 'string' ? args.invoiceId.trim() : '';
+    const rawUpi = typeof args.upiId === 'string' ? args.upiId.trim() : '';
+    const rawPhone = typeof args.phoneNumber === 'string' ? args.phoneNumber.trim() : '';
+
+    let invoiceId: string | undefined;
+    let amountInr = Number(args.amountInr);
+    let vendorName = typeof args.vendorName === 'string' && args.vendorName.trim()
+      ? args.vendorName.trim()
+      : 'Shree Ganesh Mandi';
+    let vendorUpi = 'ganeshmandi@okhdfcbank';
+    let description = typeof args.description === 'string' && args.description.trim()
+      ? args.description.trim()
+      : `Voice procurement payment — ${vendorName}`;
+
+    if (rawInvoiceId) {
+      const check = procurementStore.getInvoiceScoped(rawInvoiceId, activeBuyerId);
+      if (check.forbidden) {
+        const response = {
+          confirmed: false,
+          error: 'CROSS_TENANT_BLOCKED',
+          message: 'Access denied: that invoice belongs to another buyer account.',
+        };
+        return {
+          response,
+          outcomeHint: 'blocked_cross_tenant',
+          trace: makeTrace('blocked', response, { confirmed: false }),
+        };
+      }
+      if (!check.invoice) {
+        const response = {
+          confirmed: false,
+          error: 'INVOICE_NOT_FOUND',
+          message: `Invoice ${rawInvoiceId} was not found for your account.`,
+        };
+        return { response, trace: makeTrace('error', response, { confirmed: false }) };
+      }
+      if (check.invoice.status === 'settled') {
+        const response = {
+          confirmed: false,
+          error: 'ALREADY_SETTLED',
+          message: `Invoice ${check.invoice.id} is already settled (${check.invoice.utrRef}).`,
+        };
+        return { response, trace: makeTrace('ok', response, { confirmed: false }) };
+      }
+      invoiceId = check.invoice.id;
+      amountInr = check.invoice.amountInr;
+      vendorName = check.invoice.vendorName;
+      vendorUpi = check.invoice.upiId;
+      description = `7-Day Udhaar Khata · ${check.invoice.id} (${check.invoice.itemsSummary})`;
+    } else if (!Number.isFinite(amountInr) || amountInr <= 0) {
+      // Pick the first due Khata invoice if caller just said "pay my invoice" without specifying amount
+      const khata = procurementStore.getKhataSummary(undefined, ctx.sessionVars.creditLimitInr, activeBuyerId);
+      const due = khata.invoices.find((i) => i.status !== 'settled');
+      if (due) {
+        invoiceId = due.id;
+        amountInr = due.amountInr;
+        vendorName = due.vendorName;
+        vendorUpi = due.upiId;
+        description = `7-Day Udhaar Khata · ${due.id} (${due.itemsSummary})`;
+      } else {
+        amountInr = 2500;
+      }
+    }
+
+    if (method === 'upi' && rawUpi && !isValidUpiId(rawUpi)) {
+      const response = {
+        confirmed: false,
+        error: 'INVALID_UPI_ID',
+        message: 'That UPI ID format looks invalid. Please provide a handle like name@okaxis, 9876543210@ybl, or success@razorpay.',
+      };
+      return { response, trace: makeTrace('error', response, { confirmed: false }) };
+    }
+
+    const normalizedPhone = rawPhone ? normalizePhoneNumber(rawPhone) : null;
+    if (rawPhone && !normalizedPhone) {
+      const response = {
+        confirmed: false,
+        error: 'INVALID_PHONE',
+        message: 'Please provide a valid 10-digit Indian mobile number (e.g. 9876543210) or full number with country code (+919876543210) for OTP delivery.',
+      };
+      return { response, trace: makeTrace('error', response, { confirmed: false }) };
+    }
+
+    const created = await razorpayPayments.createOrder({
+      buyerId: activeBuyerId,
+      invoiceId,
+      vendorName,
+      vendorUpi,
+      description,
+      amountInr,
+      customerName: ctx.sessionVars.businessName,
+      customerPhone: normalizedPhone || '+919820458842',
+    });
+
+    if (!created.ok) {
+      const response = { confirmed: false, error: 'ORDER_CREATE_FAILED', message: created.error };
+      return { response, trace: makeTrace('error', response, { confirmed: false }) };
+    }
+
+    const order = created.order;
+
+    // If caller already gave their mobile number (and UPI ID when method is UPI, or non-UPI method),
+    // immediately send the 6-digit OTP to that exact number for a snappy conversational experience.
+    if (normalizedPhone && (method !== 'upi' || rawUpi)) {
+      const otpOut = await razorpayPayments.sendPaymentOtp({
+        orderId: order.orderId,
+        buyerId: activeBuyerId,
+        phoneNumber: normalizedPhone,
+        method,
+        upiId: rawUpi || undefined,
+      });
+      if (otpOut.ok) {
+        const card: PaymentOtpCardData = {
+          kind: 'payment_otp',
+          orderId: otpOut.order.orderId,
+          invoiceId: otpOut.order.invoiceId,
+          vendorName: otpOut.order.vendorName,
+          vendorUpi: otpOut.order.vendorUpi,
+          description: otpOut.order.description,
+          amountInr: otpOut.order.amountInr,
+          method: otpOut.method,
+          upiId: otpOut.upiId,
+          methodDetail: otpOut.methodDetail,
+          phoneNumber: otpOut.toPhone,
+          maskedPhone: otpOut.maskedPhone,
+          step: 'otp_sent',
+          challengeId: otpOut.challengeId,
+          deliveryChannel: otpOut.deliveryChannel,
+          expiresInSecs: otpOut.expiresInSecs,
+          attemptsLeft: 5,
+          smsSender: otpOut.smsSender,
+          demoSmsPreview: otpOut.demoSmsPreview,
+          paymentUrl: otpOut.order.paymentUrl,
+        };
+        // NEVER include raw OTP or demoSmsPreview in Gemini model response
+        const response: Record<string, unknown> = {
+          confirmed: false,
+          status: 'otp_sent',
+          orderId: otpOut.order.orderId,
+          invoiceId: otpOut.order.invoiceId || null,
+          vendorName: otpOut.order.vendorName,
+          amountInr: otpOut.order.amountInr,
+          method: otpOut.method,
+          upiId: otpOut.upiId || null,
+          toPhone: otpOut.toPhone,
+          maskedPhone: otpOut.maskedPhone,
+          challengeId: otpOut.challengeId,
+          deliveryChannel: otpOut.deliveryChannel,
+          expiresInSecs: otpOut.expiresInSecs,
+          paymentNotYetCompleted: true,
+          instruction:
+            otpOut.deliveryChannel === 'sms_live'
+              ? `A real 6-digit SMS OTP has been sent to ${otpOut.toPhone}. Ask the caller to tell you or enter that 6-digit OTP to authorize ₹${otpOut.order.amountInr}. Payment is NOT complete yet.`
+              : `A 6-digit DEMO SMS OTP notification has been dispatched for ${otpOut.toPhone} on screen. Ask the caller to read back or enter that 6-digit OTP to authorize ₹${otpOut.order.amountInr}. Payment is NOT complete yet.`,
+        };
+        return {
+          response,
+          card,
+          suggestedPrompts: ['Resend OTP', 'Check Khata balance'],
+          trace: makeTrace('ok', response, {
+            confirmed: false,
+            gated: true,
+            mocked: otpOut.deliveryChannel === 'sandbox_demo',
+          }),
+        };
+      }
+    }
+
+    const card: PaymentOtpCardData = {
+      kind: 'payment_otp',
+      orderId: order.orderId,
+      invoiceId: order.invoiceId,
+      vendorName: order.vendorName,
+      vendorUpi: order.vendorUpi,
+      description: order.description,
+      amountInr: order.amountInr,
+      method,
+      upiId: rawUpi || undefined,
+      phoneNumber: normalizedPhone ? formatDisplayPhone(normalizedPhone) : undefined,
+      maskedPhone: normalizedPhone ? maskPhoneNumber(normalizedPhone) : undefined,
+      step: 'details',
+      deliveryChannel: razorpayPayments.isSmsLiveConfigured() ? 'sms_live' : 'sandbox_demo',
+      paymentUrl: order.paymentUrl,
+    };
+
+    const missingFields: string[] = [];
+    if (method === 'upi' && !rawUpi) missingFields.push('UPI ID (e.g. name@okaxis or 9876543210@ybl)');
+    if (!normalizedPhone) missingFields.push('10-digit mobile number to receive the 6-digit OTP');
+
+    const response: Record<string, unknown> = {
+      confirmed: false,
+      status: 'awaiting_payment_details',
+      orderId: order.orderId,
+      invoiceId: order.invoiceId || null,
+      vendorName: order.vendorName,
+      amountInr: order.amountInr,
+      method,
+      upiId: rawUpi || null,
+      phoneProvided: Boolean(normalizedPhone),
+      missingFields,
+      smsOtpMode: razorpayPayments.isSmsLiveConfigured() ? 'twilio_live' : 'sandbox_demo',
+      paymentUrl: order.paymentUrl,
+      message: `Created payment order ${order.orderId} for ₹${order.amountInr.toLocaleString('en-IN')} payable to ${order.vendorName}. Payment is NOT completed yet. Ask caller for: ${missingFields.join(' and ')} so you can call send_payment_otp.`,
+    };
+
+    return {
+      response,
+      card,
+      suggestedPrompts: [
+        'Use UPI success@razorpay and send OTP to 9820458842',
+        'Pay using Card and send OTP',
+      ],
+      trace: makeTrace('ok', response, { confirmed: false, gated: true }),
+    };
+  }
+
+  if (toolName === 'send_payment_otp') {
+    let orderId = typeof args.orderId === 'string' ? args.orderId.trim() : '';
+    const phoneNumber = typeof args.phoneNumber === 'string' ? args.phoneNumber.trim() : '';
+    const method = args.method ? normalizeMethodArg(args.method) : undefined;
+    const upiId = typeof args.upiId === 'string' ? args.upiId.trim() : undefined;
+    const methodDetail = typeof args.methodDetail === 'string' ? args.methodDetail.trim() : undefined;
+
+    if (!orderId) {
+      const pending = await razorpayPayments.findLatestPendingOrderForBuyer(activeBuyerId);
+      if (pending) {
+        orderId = pending.orderId;
+      } else {
+        // Convenience: auto-create order for first due Khata invoice or ₹2,500 demo so voice flow never stalls
+        const khata = procurementStore.getKhataSummary(undefined, ctx.sessionVars.creditLimitInr, activeBuyerId);
+        const due = khata.invoices.find((i) => i.status !== 'settled');
+        const created = await razorpayPayments.createOrder({
+          buyerId: activeBuyerId,
+          invoiceId: due?.id,
+          vendorName: due?.vendorName || 'Shree Ganesh Mandi',
+          vendorUpi: due?.upiId || 'ganeshmandi@okhdfcbank',
+          description: due
+            ? `7-Day Udhaar Khata · ${due.id} (${due.itemsSummary})`
+            : 'Wholesale procurement payment (Demo)',
+          amountInr: due?.amountInr || 2500,
+          customerName: ctx.sessionVars.businessName,
+          customerPhone: phoneNumber || '+919820458842',
+        });
+        if (!created.ok) {
+          const response = { confirmed: false, error: 'NO_ACTIVE_ORDER', message: created.error };
+          return { response, trace: makeTrace('error', response, { confirmed: false }) };
+        }
+        orderId = created.order.orderId;
+      }
+    }
+
+    const otpOut = await razorpayPayments.sendPaymentOtp({
+      orderId,
+      buyerId: activeBuyerId,
+      phoneNumber,
+      method,
+      upiId,
+      methodDetail,
+    });
+
+    if (!otpOut.ok) {
+      const response = {
+        confirmed: false,
+        error: 'OTP_SEND_FAILED',
+        message: otpOut.error,
+      };
+      return {
+        response,
+        trace: makeTrace(otpOut.status === 403 ? 'blocked' : 'error', response, { confirmed: false }),
+      };
+    }
+
+    const card: PaymentOtpCardData = {
+      kind: 'payment_otp',
+      orderId: otpOut.order.orderId,
+      invoiceId: otpOut.order.invoiceId,
+      vendorName: otpOut.order.vendorName,
+      vendorUpi: otpOut.order.vendorUpi,
+      description: otpOut.order.description,
+      amountInr: otpOut.order.amountInr,
+      method: otpOut.method,
+      upiId: otpOut.upiId,
+      methodDetail: otpOut.methodDetail,
+      phoneNumber: otpOut.toPhone,
+      maskedPhone: otpOut.maskedPhone,
+      step: 'otp_sent',
+      challengeId: otpOut.challengeId,
+      deliveryChannel: otpOut.deliveryChannel,
+      expiresInSecs: otpOut.expiresInSecs,
+      attemptsLeft: 5,
+      smsSender: otpOut.smsSender,
+      demoSmsPreview: otpOut.demoSmsPreview,
+      paymentUrl: otpOut.order.paymentUrl,
+    };
+
+    // CRITICAL: NEVER pass raw demo OTP inside the model tool response!
+    const response: Record<string, unknown> = {
+      confirmed: false,
+      status: 'otp_sent',
+      orderId: otpOut.order.orderId,
+      invoiceId: otpOut.order.invoiceId || null,
+      vendorName: otpOut.order.vendorName,
+      amountInr: otpOut.order.amountInr,
+      method: otpOut.method,
+      upiId: otpOut.upiId || null,
+      toPhone: otpOut.toPhone,
+      maskedPhone: otpOut.maskedPhone,
+      challengeId: otpOut.challengeId,
+      deliveryChannel: otpOut.deliveryChannel,
+      expiresInSecs: otpOut.expiresInSecs,
+      smsSender: otpOut.smsSender,
+      paymentNotYetCompleted: true,
+      message:
+        otpOut.deliveryChannel === 'sms_live'
+          ? `Sent a real 6-digit SMS OTP to ${otpOut.toPhone} via ${otpOut.smsSender}. Valid for 5 minutes. Payment is NOT yet confirmed — ask caller to speak or enter the 6-digit OTP.`
+          : `Sent a 6-digit DEMO SMS OTP to ${otpOut.toPhone} (displayed in the on-screen DEMO SMS notification). Valid for 5 minutes. Payment is NOT yet confirmed — ask caller to speak or enter the 6-digit OTP.`,
+    };
+
+    return {
+      response,
+      card,
+      suggestedPrompts: ['Resend OTP', 'Change phone number'],
+      trace: makeTrace('ok', response, {
+        confirmed: false,
+        gated: true,
+        mocked: otpOut.deliveryChannel === 'sandbox_demo',
+      }),
+    };
+  }
+
+  // verify_payment_otp
+  let orderId = typeof args.orderId === 'string' ? args.orderId.trim() : '';
+  const challengeId = typeof args.challengeId === 'string' ? args.challengeId.trim() : undefined;
+  const otp = typeof args.otp === 'string' || typeof args.otp === 'number' ? String(args.otp) : '';
+
+  if (!orderId) {
+    const pending = await razorpayPayments.findLatestPendingOrderForBuyer(activeBuyerId);
+    if (!pending) {
+      const response = {
+        confirmed: false,
+        error: 'NO_PENDING_ORDER',
+        message: 'No pending payment order was found. Start a payment first before verifying an OTP.',
+      };
+      return { response, trace: makeTrace('error', response, { confirmed: false }) };
+    }
+    orderId = pending.orderId;
+  }
+
+  const verified = await razorpayPayments.verifyPaymentOtpAndCapture({
+    orderId,
+    buyerId: activeBuyerId,
+    challengeId,
+    otp,
+  });
+
+  if (!verified.ok) {
+    const currentOrder = await razorpayPayments.getOrderForCheckout(orderId, false);
+    const card: PaymentOtpCardData | undefined = currentOrder
+      ? {
+          kind: 'payment_otp',
+          orderId: currentOrder.orderId,
+          invoiceId: currentOrder.invoiceId,
+          vendorName: currentOrder.vendorName,
+          vendorUpi: currentOrder.vendorUpi,
+          description: currentOrder.description,
+          amountInr: currentOrder.amountInr,
+          method: currentOrder.method || 'upi',
+          phoneNumber: currentOrder.customerPhone
+            ? formatDisplayPhone(currentOrder.customerPhone)
+            : undefined,
+          maskedPhone: currentOrder.customerPhone
+            ? maskPhoneNumber(currentOrder.customerPhone)
+            : undefined,
+          step: verified.locked ? 'details' : 'otp_sent',
+          attemptsLeft: verified.attemptsLeft,
+          errorMessage: verified.error,
+          paymentUrl: currentOrder.paymentUrl,
+        }
+      : undefined;
+
+    const response: Record<string, unknown> = {
+      confirmed: false,
+      error: verified.locked ? 'OTP_LOCKED' : 'INVALID_OTP',
+      attemptsLeft: verified.attemptsLeft ?? null,
+      locked: Boolean(verified.locked),
+      message: verified.error,
+    };
+    return {
+      response,
+      card,
+      suggestedPrompts: verified.locked ? ['Send a fresh OTP'] : ['Resend OTP'],
+      trace: makeTrace(verified.status === 403 ? 'blocked' : 'error', response, { confirmed: false }),
+    };
+  }
+
+  const order = verified.order;
+
+  if (!verified.confirmed || order.status !== 'paid') {
+    const card: PaymentOtpCardData = {
+      kind: 'payment_otp',
+      orderId: order.orderId,
+      invoiceId: order.invoiceId,
+      vendorName: order.vendorName,
+      vendorUpi: order.vendorUpi,
+      description: order.description,
+      amountInr: order.amountInr,
+      method: order.method || 'upi',
+      methodDetail: order.methodLabel,
+      phoneNumber: verified.toPhone,
+      maskedPhone: verified.maskedPhone,
+      step: 'failed',
+      deliveryChannel: verified.deliveryChannel,
+      errorMessage:
+        order.failureReason || 'Bank declined the payment after OTP verification. No funds charged.',
+      paymentUrl: order.paymentUrl,
+    };
+    const response = {
+      confirmed: false,
+      status: 'failed',
+      orderId: order.orderId,
+      message: card.errorMessage,
+    };
+    return {
+      response,
+      card,
+      suggestedPrompts: ['Retry payment with another UPI ID', 'Speak to a human specialist'],
+      trace: makeTrace('error', response, { confirmed: false }),
+    };
+  }
+
+  // Settle linked Khata invoice if applicable
+  if (order.invoiceId) {
+    procurementStore.settleKhataInvoice(order.invoiceId, order.buyerId, order.utrRef);
+  }
+
+  const card: PaymentOtpCardData = {
+    kind: 'payment_otp',
+    orderId: order.orderId,
+    invoiceId: order.invoiceId,
+    vendorName: order.vendorName,
+    vendorUpi: order.vendorUpi,
+    description: order.description,
+    amountInr: order.amountInr,
+    method: order.method || 'upi',
+    methodDetail: order.methodLabel,
+    phoneNumber: verified.toPhone,
+    maskedPhone: verified.maskedPhone,
+    step: 'paid',
+    deliveryChannel: verified.deliveryChannel,
+    razorpayPaymentId: order.razorpayPaymentId,
+    utrRef: order.utrRef,
+    signatureVerified: order.signatureVerified,
+    paidAt: order.paidAt,
+    paymentUrl: order.paymentUrl,
+  };
+
+  const response: Record<string, unknown> = {
+    confirmed: true,
+    status: 'paid',
+    alreadyPaid: verified.alreadyPaid,
+    orderId: order.orderId,
+    invoiceId: order.invoiceId || null,
+    vendorName: order.vendorName,
+    amountInr: order.amountInr,
+    method: order.method || 'upi',
+    methodLabel: order.methodLabel || 'UPI',
+    maskedPhone: verified.maskedPhone,
+    razorpayPaymentId: order.razorpayPaymentId,
+    utrRef: order.utrRef,
+    receiptId: order.utrRef || order.razorpayPaymentId,
+    signatureVerified: order.signatureVerified,
+    paidAt: order.paidAt,
+    mode: order.mode,
+    message: `OTP verified for ${verified.maskedPhone}. Payment of ₹${order.amountInr.toLocaleString('en-IN')} to ${order.vendorName} is complete (${order.mode === 'demo' ? 'Razorpay Demo' : 'Razorpay'}). Payment ID: ${order.razorpayPaymentId}, UTR: ${order.utrRef}.`,
+  };
+
+  return {
+    response,
+    card,
+    suggestedPrompts: ['Check updated Khata balance', 'Check Vasai East onion rates'],
+    trace: makeTrace('ok', response, {
+      confirmed: true,
+      receiptId: order.utrRef || order.razorpayPaymentId,
+      mocked: order.mode === 'demo',
+    }),
   };
 }

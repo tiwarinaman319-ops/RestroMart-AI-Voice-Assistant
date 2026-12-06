@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './server/loadEnv.ts';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -26,7 +26,7 @@ import {
 import { razorpayPayments } from './server/payments.ts';
 import {
   buildSystemInstruction,
-  executeProcurementTool,
+  executeProcurementToolAsync,
   getProcurementFunctionDeclarations,
 } from './server/geminiTools.ts';
 import { mcpRouter, MCP_TOOLS } from './server/mcpServer.ts';
@@ -151,7 +151,23 @@ function formatApiError(err: unknown): { status: number; message: string } {
   };
 }
 
-export async function createAppServer(): Promise<http.Server> {
+let cachedAppPromise: Promise<express.Express> | null = null;
+
+/**
+ * Builds and caches the Express API application (with one-time Neon DB, Auth, and Razorpay init).
+ * Shared between the standalone Node/WebSocket server (`startServer`) and Vercel Serverless (`api/index.ts`).
+ */
+export function createApiApp(): Promise<express.Express> {
+  if (!cachedAppPromise) {
+    cachedAppPromise = buildExpressApp().catch((err) => {
+      cachedAppPromise = null;
+      throw err;
+    });
+  }
+  return cachedAppPromise;
+}
+
+async function buildExpressApp(): Promise<express.Express> {
   // Single safe startup pass: hydrates/seeds Neon PostgreSQL when DATABASE_URL is configured
   await procurementStore.initDatabase();
   await authAndVendors.init();
@@ -189,6 +205,7 @@ export async function createAppServer(): Promise<http.Server> {
       databaseConnected: isNeonConnected(),
       googleOAuthConfigured: authAndVendors.getGoogleOAuthStatus().configured,
       razorpayMode: razorpayPayments.getStatus().mode,
+      smsOtpMode: razorpayPayments.getStatus().smsOtpMode,
       configVersion: procurementStore.getActiveConfigVersion().version,
       persistence: procurementStore.getPersistenceMode(),
     });
@@ -1213,17 +1230,119 @@ export async function createAppServer(): Promise<http.Server> {
     });
   });
 
+  /* --- Payment Mobile OTP (Live Twilio SMS when configured, else honest DEMO SMS) --- */
+  app.post('/api/payments/otp/send', async (req, res) => {
+    if (!checkRateLimit(`pay_otp_send:${clientIp(req)}`, 25, 10 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many OTP send requests. Please wait a few minutes.' });
+      return;
+    }
+    const orderId = String(req.body?.orderId || '').trim();
+    const phoneNumber = String(req.body?.phoneNumber || '').trim();
+    const buyerId =
+      typeof req.body?.buyerId === 'string' && req.body.buyerId.trim()
+        ? sanitizeBuyerId(req.body.buyerId)
+        : undefined;
+    const method = typeof req.body?.method === 'string' ? req.body.method : undefined;
+    const upiId = typeof req.body?.upiId === 'string' ? req.body.upiId : undefined;
+    const methodDetail =
+      typeof req.body?.methodDetail === 'string' ? req.body.methodDetail : undefined;
+
+    const out = await razorpayPayments.sendPaymentOtp({
+      orderId,
+      buyerId,
+      phoneNumber,
+      method,
+      upiId,
+      methodDetail,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      challengeId: out.challengeId,
+      order: out.order,
+      toPhone: out.toPhone,
+      maskedPhone: out.maskedPhone,
+      method: out.method,
+      upiId: out.upiId,
+      methodDetail: out.methodDetail,
+      deliveryChannel: out.deliveryChannel,
+      expiresInSecs: out.expiresInSecs,
+      smsSender: out.smsSender,
+      ...(out.demoSmsPreview ? { demoSmsPreview: out.demoSmsPreview } : {}),
+    });
+  });
+
+  app.post('/api/payments/otp/verify', async (req, res) => {
+    if (!checkRateLimit(`pay_otp_verify:${clientIp(req)}`, 40, 10 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many OTP verification attempts. Please wait a moment.' });
+      return;
+    }
+    const orderId = String(req.body?.orderId || '').trim();
+    const challengeId =
+      typeof req.body?.challengeId === 'string' && req.body.challengeId.trim()
+        ? req.body.challengeId.trim()
+        : undefined;
+    const buyerId =
+      typeof req.body?.buyerId === 'string' && req.body.buyerId.trim()
+        ? sanitizeBuyerId(req.body.buyerId)
+        : undefined;
+    const otp =
+      typeof req.body?.otp === 'string' || typeof req.body?.otp === 'number'
+        ? String(req.body.otp)
+        : '';
+
+    const verified = await razorpayPayments.verifyPaymentOtpAndCapture({
+      orderId,
+      buyerId,
+      challengeId,
+      otp,
+    });
+    if (!verified.ok) {
+      res.status(verified.status).json({
+        confirmed: false,
+        error: verified.error,
+        attemptsLeft: verified.attemptsLeft,
+        locked: verified.locked,
+      });
+      return;
+    }
+
+    let settledInvoice = undefined;
+    let khataSummary = undefined;
+    if (verified.confirmed && verified.order.status === 'paid' && verified.order.invoiceId) {
+      const settled = procurementStore.settleKhataInvoice(
+        verified.order.invoiceId,
+        verified.order.buyerId,
+        verified.order.utrRef,
+      );
+      settledInvoice = settled.invoice;
+      khataSummary = procurementStore.getKhataSummary(undefined, 75000, verified.order.buyerId);
+    }
+
+    res.json({
+      confirmed: verified.confirmed,
+      alreadyPaid: verified.alreadyPaid,
+      order: verified.order,
+      toPhone: verified.toPhone,
+      maskedPhone: verified.maskedPhone,
+      deliveryChannel: verified.deliveryChannel,
+      invoice: settledInvoice,
+      ...(khataSummary || {}),
+    });
+  });
+
   // Shareable short payment URL: redirects safely to relative SPA checkout route
-  const redirectPayPage = (req: express.Request, res: express.Response): void => {
+  app.get('/pay/:ref', (req, res) => {
     const ref = String(req.params.ref || '').trim();
     if (ref === 'demo' || razorpayPayments.isValidOrderId(ref)) {
       res.redirect(302, `/?pay=${encodeURIComponent(ref)}`);
       return;
     }
     res.redirect(302, '/?pay=demo');
-  };
-  app.get('/pay/:ref', redirectPayPage);
-  app.get('/api/pay/:ref', redirectPayPage);
+  });
 
   /* --- 4-Digit Handover PIN Verification (Tenant Scoped) --- */
   app.post('/api/orders/verify-pin', (req, res) => {
@@ -1420,33 +1539,35 @@ export async function createAppServer(): Promise<http.Server> {
 
         if (functionCalls && functionCalls.length > 0 && modelContent) {
           contents.push(modelContent);
-          const responseParts = functionCalls.map((fc) => {
-            const out = executeProcurementTool(
-              fc.name || '',
-              fc.args as Record<string, unknown> | undefined,
-              {
-                source: 'chat',
-                sessionId,
-                sessionVars: mergedVars,
-                guardrails: mergedGuardrails,
-                mockToolsOn: Boolean(mockToolsOn),
-                mockScenario: (mockScenario as MockScenario) || 'default',
-              },
-            );
-            traces.push(out.trace);
-            if (out.card) emittedCard = out.card;
-            if (out.suggestedPrompts) suggestedPrompts = out.suggestedPrompts;
-            if (out.outcomeHint && out.outcomeHint !== 'resolved') outcome = out.outcomeHint;
-            if (out.trace.confirmed && out.trace.receiptId) verifiedReceiptId = out.trace.receiptId;
+          const responseParts = await Promise.all(
+            functionCalls.map(async (fc) => {
+              const out = await executeProcurementToolAsync(
+                fc.name || '',
+                fc.args as Record<string, unknown> | undefined,
+                {
+                  source: 'chat',
+                  sessionId,
+                  sessionVars: mergedVars,
+                  guardrails: mergedGuardrails,
+                  mockToolsOn: Boolean(mockToolsOn),
+                  mockScenario: (mockScenario as MockScenario) || 'default',
+                },
+              );
+              traces.push(out.trace);
+              if (out.card) emittedCard = out.card;
+              if (out.suggestedPrompts) suggestedPrompts = out.suggestedPrompts;
+              if (out.outcomeHint && out.outcomeHint !== 'resolved') outcome = out.outcomeHint;
+              if (out.trace.confirmed && out.trace.receiptId) verifiedReceiptId = out.trace.receiptId;
 
-            return {
-              functionResponse: {
-                id: fc.id,
-                name: fc.name || 'unknown',
-                response: out.response,
-              },
-            };
-          });
+              return {
+                functionResponse: {
+                  id: fc.id,
+                  name: fc.name || 'unknown',
+                  response: out.response,
+                },
+              };
+            }),
+          );
 
           contents.push({ role: 'user', parts: responseParts });
           continue;
@@ -1571,6 +1692,12 @@ export async function createAppServer(): Promise<http.Server> {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createApiApp();
+
   /* --- HTTP Server + Gemini Live API Bidirectional WebSocket (/api/live) --- */
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/api/live' });
@@ -1690,35 +1817,44 @@ export async function createAppServer(): Promise<http.Server> {
 
                 const calls = liveMsg.toolCall?.functionCalls ?? [];
                 if (calls.length > 0 && liveSession) {
-                  const responses = calls.map((call) => {
-                    const out = executeProcurementTool(
-                      call.name || '',
-                      call.args as Record<string, unknown> | undefined,
-                      {
-                        source: 'live',
-                        sessionId,
-                        sessionVars,
-                        guardrails,
-                        mockToolsOn,
-                        mockScenario,
-                      },
-                    );
-                    safeSend({
-                      type: 'tool_trace',
-                      trace: out.trace,
-                      card: out.card,
-                      suggestedPrompts: out.suggestedPrompts,
-                      identity: out.identityChanged
-                        ? procurementStore.getIdentityState(sessionId, sessionVars.buyerId)
-                        : undefined,
+                  void Promise.all(
+                    calls.map(async (call) => {
+                      const out = await executeProcurementToolAsync(
+                        call.name || '',
+                        call.args as Record<string, unknown> | undefined,
+                        {
+                          source: 'live',
+                          sessionId,
+                          sessionVars,
+                          guardrails,
+                          mockToolsOn,
+                          mockScenario,
+                        },
+                      );
+                      safeSend({
+                        type: 'tool_trace',
+                        trace: out.trace,
+                        card: out.card,
+                        suggestedPrompts: out.suggestedPrompts,
+                        identity: out.identityChanged
+                          ? procurementStore.getIdentityState(sessionId, sessionVars.buyerId)
+                          : undefined,
+                      });
+                      return {
+                        id: call.id,
+                        name: call.name || 'unknown',
+                        response: out.response,
+                      };
+                    }),
+                  )
+                    .then((responses) => {
+                      if (liveSession) {
+                        liveSession.sendToolResponse({ functionResponses: responses });
+                      }
+                    })
+                    .catch((toolErr) => {
+                      console.error('[/api/live] Async tool execution error:', toolErr);
                     });
-                    return {
-                      id: call.id,
-                      name: call.name || 'unknown',
-                      response: out.response,
-                    };
-                  });
-                  liveSession.sendToolResponse({ functionResponses: responses });
                 }
               },
               onerror: (ev: unknown) => {
@@ -1829,18 +1965,14 @@ export async function createAppServer(): Promise<http.Server> {
     });
   }
 
-  return server;
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`RestroMart AI server running on http://0.0.0.0:${PORT}`);
+  });
 }
 
-if (process.env.VERCEL !== '1') {
-  createAppServer()
-    .then((server) => {
-      server.listen(PORT, '0.0.0.0', () => {
-        console.log(`RestroMart AI server running on http://0.0.0.0:${PORT}`);
-      });
-    })
-    .catch((err) => {
-      console.error('Failed to start RestroMart AI server:', err);
-      process.exit(1);
-    });
+if (!process.env.VERCEL && process.env.DISABLE_AUTO_LISTEN !== 'true') {
+  startServer().catch((err) => {
+    console.error('Failed to start RestroMart AI server:', err);
+    process.exit(1);
+  });
 }

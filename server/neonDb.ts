@@ -44,7 +44,7 @@ function sanitizeDbError(err: unknown): string {
 }
 
 function parseValidatedDatabaseUrl(): string | null {
-  const raw = process.env.DATABASE_URL?.trim();
+  const raw = (process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
   if (!raw || raw === 'MY_NEON_DATABASE_URL' || raw.includes('<password>')) {
     return null;
   }

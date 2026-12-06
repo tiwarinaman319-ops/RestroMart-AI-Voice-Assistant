@@ -12,6 +12,7 @@ import type {
   DealChatCardData,
   DeliveryBooking,
   DeliverySlot,
+  DemoSmsPreview,
   HandoffTicket,
   HubTab,
   InlineCardData,
@@ -45,6 +46,7 @@ import { AuthModal } from './components/AuthModal';
 import type { AuthModalMode } from './components/AuthModal';
 import { RazorpayCheckoutModal } from './components/RazorpayCheckoutModal';
 import type { PaymentCompletionPayload } from './components/RazorpayCheckoutModal';
+import { DemoSmsBanner } from './components/DemoSmsBanner';
 import { signOutGoogle } from './lib/googleAuth';
 
 const HISTORY_STORAGE_KEY = 'restromart_ai_history_v1';
@@ -131,6 +133,7 @@ export default function App() {
 
   const [traces, setTraces] = useState<ToolTraceEntry[]>(INITIAL_TOOL_TRACES);
   const [savedSessions, setSavedSessions] = useState<SavedSession[]>(loadSavedHistory);
+  const [demoSms, setDemoSms] = useState<DemoSmsPreview | null>(null);
 
   // Refs for real-time audio / WebSocket / SSE / DOM orb animations
   const sessionIdRef = useRef<string>(
@@ -389,7 +392,19 @@ export default function App() {
     setCallState('connecting');
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
+    const configuredWs = (import.meta.env.VITE_LIVE_WS_URL as string | undefined)?.trim();
+    let liveWsUrl = `${protocol}//${window.location.host}/api/live`;
+    if (configuredWs) {
+      try {
+        const parsed = new URL(configuredWs);
+        if (parsed.protocol === 'wss:' || parsed.protocol === 'ws:') {
+          liveWsUrl = parsed.toString();
+        }
+      } catch {
+        // Fall back to same-origin /api/live if invalid URL
+      }
+    }
+    const ws = new WebSocket(liveWsUrl);
     wsRef.current = ws;
 
     const player = new PcmPlayer24k({
@@ -539,6 +554,18 @@ export default function App() {
           setTraces((prev) => [msg.trace!, ...prev]);
           if (msg.card) {
             pendingLiveCardRef.current = msg.card;
+            if (msg.card.kind === 'payment_otp') {
+              if (msg.card.demoSmsPreview) {
+                setDemoSms(msg.card.demoSmsPreview);
+              }
+              if (msg.card.step === 'paid') {
+                setDemoSms(null);
+                setPaymentRefreshSeq((n) => n + 1);
+                showToast(
+                  `OTP verified · Paid ₹${msg.card.amountInr.toLocaleString('en-IN')} (${msg.card.utrRef || msg.card.razorpayPaymentId || 'Razorpay'})`,
+                );
+              }
+            }
           }
           if (msg.suggestedPrompts?.length) {
             setQuickPrompts(msg.suggestedPrompts);
@@ -821,6 +848,20 @@ export default function App() {
         // If Architect gate was OFF and an SOS poll broadcasted immediately, open SSE stream
         if (data.card?.kind === 'sos' && data.card.status === 'live') {
           subscribeSosStream(assistantId, data.card.pollId);
+        }
+
+        // If chat tool dispatched a sandbox DEMO SMS OTP or completed an OTP payment
+        if (data.card?.kind === 'payment_otp') {
+          if (data.card.demoSmsPreview) {
+            setDemoSms(data.card.demoSmsPreview);
+          }
+          if (data.card.step === 'paid') {
+            setDemoSms(null);
+            setPaymentRefreshSeq((n) => n + 1);
+            showToast(
+              `OTP verified · Paid ₹${data.card.amountInr.toLocaleString('en-IN')} (${data.card.utrRef || data.card.razorpayPaymentId || 'Razorpay'})`,
+            );
+          }
         }
 
         if (voiceSettings.autoSpeakReplies) {
@@ -1111,6 +1152,7 @@ export default function App() {
         ...prev,
       ]);
 
+      setDemoSms(null);
       setPaymentRefreshSeq((n) => n + 1);
       showToast(
         `Paid ₹${order.amountInr.toLocaleString('en-IN')} via Razorpay${order.mode === 'demo' ? ' (Demo)' : ''} · ${order.utrRef || order.razorpayPaymentId}`,
@@ -1558,6 +1600,11 @@ export default function App() {
             onBookSlotDirect={handleBookSlotDirect}
             onConfirmCancelBooking={handleConfirmCancelBooking}
             onEscalateHuman={handleEscalateHuman}
+            onSmsPreview={(sms) => setDemoSms(sms)}
+            onOpenRazorpayOrder={(orderId) => {
+              void handleOpenRazorpay({ orderId });
+            }}
+            onPaymentOtpCaptured={handlePaymentCaptured}
             onNotify={showToast}
           />
         </main>
@@ -1642,7 +1689,19 @@ export default function App() {
           setPaymentRefreshSeq((n) => n + 1);
         }}
         onPaymentCaptured={handlePaymentCaptured}
+        onSmsPreview={(sms) => setDemoSms(sms)}
         onNotify={showToast}
+      />
+
+      <DemoSmsBanner
+        sms={demoSms}
+        onDismiss={() => setDemoSms(null)}
+        onCopyOtp={(otp) => showToast(`Copied DEMO OTP ${otp}`)}
+        canSendToChat={view === 'assistant' && !paymentModal.open && !isSending}
+        onSendOtpToChat={(otp) => {
+          setDemoSms(null);
+          void handleSubmitMessage(`My OTP is ${otp}`);
+        }}
       />
     </div>
   );

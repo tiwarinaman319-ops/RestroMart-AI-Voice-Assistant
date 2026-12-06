@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import type {
+  DemoSmsPreview,
   KhataInvoice,
   PaymentMethodKind,
   PaymentOrderRecord,
+  PaymentOtpDeliveryChannel,
 } from '../types/procurement';
 
 declare global {
@@ -28,6 +30,7 @@ interface RazorpayCheckoutModalProps {
   onClose: () => void;
   onOrderUpdated: (order: PaymentOrderRecord) => void;
   onPaymentCaptured: (payload: PaymentCompletionPayload) => void;
+  onSmsPreview?: (sms: DemoSmsPreview) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -147,10 +150,12 @@ export function RazorpayCheckoutModal({
   onClose,
   onOrderUpdated,
   onPaymentCaptured,
+  onSmsPreview,
   onNotify,
 }: RazorpayCheckoutModalProps) {
   const [method, setMethod] = useState<PaymentMethodKind>('upi');
   const [upiId, setUpiId] = useState('success@razorpay');
+  const [phoneNumber, setPhoneNumber] = useState('+91 98204 58842');
   const [cardBrand, setCardBrand] = useState<'Visa' | 'Mastercard' | 'RuPay'>('Visa');
   const [cardLast4, setCardLast4] = useState('1111');
   const [cardExpiry, setCardExpiry] = useState('12/29');
@@ -158,15 +163,27 @@ export function RazorpayCheckoutModal({
   const [bank, setBank] = useState('HDFC Bank');
   const [wallet, setWallet] = useState('Amazon Pay');
 
-  const [step, setStep] = useState<'select' | 'processing' | 'success' | 'failed'>('select');
+  const [step, setStep] = useState<'select' | 'otp' | 'processing' | 'success' | 'failed'>('select');
   const [processingText, setProcessingText] = useState('Connecting to Razorpay gateway…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sdkLaunching, setSdkLaunching] = useState(false);
+
+  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpTargetPhone, setOtpTargetPhone] = useState('');
+  const [otpChannel, setOtpChannel] = useState<PaymentOtpDeliveryChannel>('sandbox_demo');
+  const [otpCountdown, setOtpCountdown] = useState(300);
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [lastSmsPreview, setLastSmsPreview] = useState<DemoSmsPreview | null>(null);
 
   useEffect(() => {
     if (!open || !order) return;
     setErrorMsg(null);
     setCardHolder(order.customerName || 'Hotel Royal Palace');
+    if (order.customerPhone) setPhoneNumber(order.customerPhone);
+    setOtpCode('');
+    setOtpChallengeId(null);
+    setLastSmsPreview(null);
     if (order.status === 'paid') {
       setStep('success');
     } else if (order.status === 'failed') {
@@ -175,7 +192,15 @@ export function RazorpayCheckoutModal({
     } else {
       setStep('select');
     }
-  }, [open, order]);
+  }, [open, order?.orderId]);
+
+  useEffect(() => {
+    if (step !== 'otp' || otpCountdown <= 0) return;
+    const id = window.setInterval(() => {
+      setOtpCountdown((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [step, otpCountdown]);
 
   useEffect(() => {
     if (!open) return;
@@ -288,6 +313,122 @@ export function RazorpayCheckoutModal({
       setErrorMsg(resp?.error?.description || 'Razorpay payment failed.');
     });
     rzp.open();
+  };
+
+  const handleSendOtp = async () => {
+    if (!order) return;
+    const cleanPhone = phoneNumber.trim();
+    if (!cleanPhone) {
+      setErrorMsg('Please enter the mobile number where the 6-digit OTP should be sent.');
+      return;
+    }
+    setOtpBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/payments/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: order.orderId,
+          phoneNumber: cleanPhone,
+          method,
+          upiId: method === 'upi' ? upiId.trim() || undefined : undefined,
+          methodDetail: getMethodDetail(),
+        }),
+      });
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        challengeId?: string;
+        order?: PaymentOrderRecord;
+        toPhone?: string;
+        maskedPhone?: string;
+        deliveryChannel?: PaymentOtpDeliveryChannel;
+        expiresInSecs?: number;
+        demoSmsPreview?: DemoSmsPreview;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.ok || !data.challengeId) {
+        setErrorMsg(data?.error || 'Could not send OTP to that phone number.');
+        return;
+      }
+      if (data.order) onOrderUpdated(data.order);
+      setOtpChallengeId(data.challengeId);
+      setOtpTargetPhone(data.toPhone || cleanPhone);
+      setOtpChannel(data.deliveryChannel || 'sandbox_demo');
+      setOtpCountdown(data.expiresInSecs ?? 300);
+      setOtpCode('');
+      setLastSmsPreview(data.demoSmsPreview || null);
+      if (data.demoSmsPreview) {
+        onSmsPreview?.(data.demoSmsPreview);
+      }
+      setStep('otp');
+      onNotify(
+        data.deliveryChannel === 'sms_live'
+          ? `Live SMS OTP sent to ${data.toPhone || cleanPhone}`
+          : `DEMO SMS OTP sent to ${data.toPhone || cleanPhone}`,
+      );
+    } catch {
+      setErrorMsg('Network error sending OTP.');
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    if (!order) return;
+    const cleanOtp = otpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanOtp.length !== 6) {
+      setErrorMsg('Please enter the exact 6-digit numeric OTP.');
+      return;
+    }
+    setOtpBusy(true);
+    setErrorMsg(null);
+    setStep('processing');
+    setProcessingText('Verifying 6-digit mobile OTP & HMAC-SHA256 signature…');
+
+    try {
+      const res = await fetch('/api/payments/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: order.orderId,
+          challengeId: otpChallengeId || undefined,
+          otp: cleanOtp,
+        }),
+      });
+      const data = await readJsonSafe<{
+        confirmed?: boolean;
+        order?: PaymentOrderRecord;
+        invoice?: KhataInvoice;
+        invoices?: KhataInvoice[];
+        totalOutstandingInr?: number;
+        locked?: boolean;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.order) {
+        setErrorMsg(data?.error || 'Incorrect OTP. Please try again.');
+        setStep(data?.locked ? 'select' : 'otp');
+        return;
+      }
+      onOrderUpdated(data.order);
+      if (data.confirmed && data.order.status === 'paid') {
+        onPaymentCaptured({
+          order: data.order,
+          invoice: data.invoice,
+          invoices: data.invoices,
+          totalOutstandingInr: data.totalOutstandingInr,
+        });
+        setStep('success');
+      } else {
+        setErrorMsg(data.order.failureReason || 'Simulated bank decline after OTP check.');
+        setStep('failed');
+      }
+    } catch {
+      setErrorMsg('Network error verifying OTP.');
+      setStep('otp');
+    } finally {
+      setOtpBusy(false);
+    }
   };
 
   const handleDemoPay = async (outcome: 'success' | 'failed') => {
@@ -465,6 +606,102 @@ export function RazorpayCheckoutModal({
               <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
                 Creating Razorpay checkout order…
               </p>
+            </div>
+          ) : step === 'otp' ? (
+            <div className="py-2 flex flex-col gap-4">
+              <div className="rounded-[10px] border border-[#0B5ED7]/30 bg-[#0B5ED7]/6 p-3.5 flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[16px] text-[#0B5ED7]" aria-hidden="true">
+                      sms
+                    </span>
+                    <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[#0B5ED7]">
+                      {otpChannel === 'sms_live' ? 'Live SMS OTP Sent' : 'Demo SMS OTP Sent'}
+                    </span>
+                  </div>
+                  <p className="font-body text-[12.5px] text-light-on-surface dark:text-dark-on-surface mt-1">
+                    Enter the 6-digit OTP sent to{' '}
+                    <strong className="font-mono">{otpTargetPhone}</strong>
+                  </p>
+                  <p className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5 truncate">
+                    {method === 'upi' ? `UPI · ${upiId.trim() || 'auto'}` : getMethodDetail()} · Expires in{' '}
+                    {String(Math.floor(otpCountdown / 60)).padStart(2, '0')}:
+                    {String(otpCountdown % 60).padStart(2, '0')}
+                  </p>
+                </div>
+                {lastSmsPreview && onSmsPreview && (
+                  <button
+                    type="button"
+                    onClick={() => onSmsPreview(lastSmsPreview)}
+                    className="px-2.5 py-1 rounded-[6px] border border-[#0B5ED7]/35 bg-white dark:bg-dark-surface font-label text-[11px] text-[#0B5ED7] hover:bg-[#0B5ED7]/10 cursor-pointer shrink-0"
+                  >
+                    Show SMS
+                  </button>
+                )}
+              </div>
+
+              {errorMsg && (
+                <div className="rounded-[8px] border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300">
+                  {errorMsg}
+                </div>
+              )}
+
+              <label className="flex flex-col gap-1.5">
+                <span className="font-label text-[12px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  6-Digit Authorization OTP
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoFocus
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && otpCode.length === 6 && !otpBusy) {
+                      void handleVerifyOtp();
+                    }
+                  }}
+                  placeholder="• • • • • •"
+                  className="w-full h-12 rounded-[10px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-4 font-mono text-[22px] tracking-[0.45em] text-center text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-[#0B5ED7]/45"
+                />
+              </label>
+
+              <button
+                type="button"
+                disabled={otpBusy || otpCode.length !== 6}
+                onClick={() => void handleVerifyOtp()}
+                className="w-full h-10 rounded-[8px] bg-[#0B5ED7] hover:bg-[#094DB2] disabled:opacity-55 text-white font-label text-label-lg flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <RazorpayMark />
+                <span>
+                  {otpBusy
+                    ? 'Verifying OTP…'
+                    : `Verify OTP & Pay ₹${order.amountInr.toLocaleString('en-IN')}`}
+                </span>
+              </button>
+
+              <div className="flex items-center justify-between text-[12px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                <button
+                  type="button"
+                  disabled={otpBusy}
+                  onClick={() => void handleSendOtp()}
+                  className="font-label text-[#0B5ED7] hover:underline disabled:opacity-50 cursor-pointer"
+                >
+                  Resend OTP
+                </button>
+                <button
+                  type="button"
+                  disabled={otpBusy}
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setStep('select');
+                  }}
+                  className="font-label hover:underline cursor-pointer"
+                >
+                  Change mobile number
+                </button>
+              </div>
             </div>
           ) : step === 'processing' ? (
             <div className="py-12 text-center flex flex-col items-center gap-3">
@@ -821,18 +1058,39 @@ export function RazorpayCheckoutModal({
                 </div>
               )}
 
-              {/* Primary Pay & Demo Failure Buttons */}
-              <div className="flex flex-col gap-2 pt-1">
+              {/* Linked Mobile Number for 6-Digit SMS OTP */}
+              <label className="flex flex-col gap-1 pt-1 border-t border-light-outline-variant dark:border-dark-outline-variant">
+                <span className="font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center justify-between">
+                  <span>Mobile number for OTP verification *</span>
+                  <span className="font-mono text-[10px] text-[#0B5ED7]">6-digit SMS OTP</span>
+                </span>
+                <input
+                  type="tel"
+                  value={phoneNumber}
+                  onChange={(e) => setPhoneNumber(e.target.value)}
+                  placeholder="+91 98765 43210"
+                  className="w-full rounded-[8px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface px-3 py-2 font-mono text-[12.5px] text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-[#0B5ED7]/35"
+                />
+              </label>
+
+              {/* Primary OTP Pay & Demo Failure Buttons */}
+              <div className="flex flex-col gap-2 pt-0.5">
                 <button
                   type="button"
-                  onClick={() => void handleDemoPay('success')}
-                  className="w-full h-10 rounded-[8px] bg-[#0B5ED7] hover:bg-[#094DB2] text-white font-label text-label-lg flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  disabled={otpBusy}
+                  onClick={() => void handleSendOtp()}
+                  className="w-full h-10 rounded-[8px] bg-[#0B5ED7] hover:bg-[#094DB2] disabled:opacity-60 text-white font-label text-label-lg flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   <RazorpayMark />
-                  <span>Pay ₹{order.amountInr.toLocaleString('en-IN')} (Simulate Success)</span>
+                  <span>
+                    {otpBusy
+                      ? 'Sending OTP…'
+                      : `Send OTP & Pay ₹${order.amountInr.toLocaleString('en-IN')}`}
+                  </span>
                 </button>
                 <button
                   type="button"
+                  disabled={otpBusy}
                   onClick={() => void handleDemoPay('failed')}
                   className="w-full h-8 rounded-[8px] border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container font-label text-[11.5px] cursor-pointer"
                 >

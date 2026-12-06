@@ -105,7 +105,7 @@ export function VoiceStage({
           {(callState === 'live_listening' || callState === 'live_speaking') && (
             <div
               aria-hidden="true"
-              className="voice-orb-ring absolute inset-0 rounded-full border border-accent/40 pointer-events-none"
+              className="voice-orb-ring absolute inset-0 rounded-full border border-[#2563EB]/45 pointer-events-none"
             />
           )}
 
@@ -115,7 +115,7 @@ export function VoiceStage({
               isOrbBreathing && !isLiveConnected ? 'voice-orb-active' : ''
             }`}
           >
-            {/* Dynamic warm copper glow overlay modulated by live mic / playback RMS */}
+            {/* Dynamic cerulean blue glow overlay modulated by live mic / playback RMS */}
             <div
               ref={orbGlowRef}
               aria-hidden="true"

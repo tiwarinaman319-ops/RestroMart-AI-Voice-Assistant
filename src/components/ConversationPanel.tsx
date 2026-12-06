@@ -4,8 +4,11 @@ import type {
   CallState,
   ChatMessage,
   DealChatCardData,
+  DemoSmsPreview,
   InlineCardData,
+  KhataInvoice,
   LanguageOption,
+  PaymentOrderRecord,
   SosPollCardData,
 } from '../types/procurement';
 import { ActionCard } from './ActionCards';
@@ -41,6 +44,14 @@ interface ConversationPanelProps {
   }) => Promise<BookingCardData | null>;
   onConfirmCancelBooking: (bookingId: string) => Promise<BookingCardData | null>;
   onEscalateHuman: (reason: string, summary: string) => Promise<void>;
+  onSmsPreview?: (sms: DemoSmsPreview) => void;
+  onOpenRazorpayOrder?: (orderId: string) => void;
+  onPaymentOtpCaptured?: (payload: {
+    order: PaymentOrderRecord;
+    invoice?: KhataInvoice;
+    invoices?: KhataInvoice[];
+    totalOutstandingInr?: number;
+  }) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -120,6 +131,9 @@ export function ConversationPanel({
   onBookSlotDirect,
   onConfirmCancelBooking,
   onEscalateHuman,
+  onSmsPreview,
+  onOpenRazorpayOrder,
+  onPaymentOtpCaptured,
   onNotify,
 }: ConversationPanelProps) {
   const feedEndRef = useRef<HTMLDivElement>(null);
@@ -188,6 +202,7 @@ export function ConversationPanel({
                 {[
                   'What are your business hours?',
                   'Check Vasai East onion rates under ₹38/kg',
+                  'Pay my invoice via UPI with OTP',
                   'Book 25 kg tomatoes for tomorrow 7 AM',
                   'Speak to a human specialist',
                 ].map((prompt) => (
@@ -281,6 +296,9 @@ export function ConversationPanel({
                         onBookSlotDirect={onBookSlotDirect}
                         onConfirmCancelBooking={onConfirmCancelBooking}
                         onEscalateHuman={onEscalateHuman}
+                        onSmsPreview={onSmsPreview}
+                        onOpenRazorpayOrder={onOpenRazorpayOrder}
+                        onPaymentOtpCaptured={onPaymentOtpCaptured}
                         onQuickPrompt={(p) => onSubmitMessage(p)}
                         onNotify={onNotify}
                       />
