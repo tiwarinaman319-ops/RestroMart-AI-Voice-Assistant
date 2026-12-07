@@ -255,8 +255,31 @@ class RazorpayPaymentService {
       `;
       await sql`CREATE INDEX IF NOT EXISTS idx_payment_tx_owner ON payment_transactions (owner_buyer_id, created_at DESC)`;
       await sql`CREATE INDEX IF NOT EXISTS idx_payment_tx_invoice ON payment_transactions (invoice_id)`;
+      await sql`
+        CREATE TABLE IF NOT EXISTS payment_otp_challenges (
+          challenge_id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL,
+          buyer_id TEXT NOT NULL,
+          to_phone_e164 TEXT NOT NULL,
+          masked_phone TEXT NOT NULL,
+          method TEXT NOT NULL,
+          upi_id TEXT,
+          method_detail TEXT,
+          salt TEXT NOT NULL,
+          otp_hash TEXT NOT NULL,
+          delivery_channel TEXT NOT NULL,
+          sms_sender TEXT NOT NULL,
+          attempts_used INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          consumed BOOLEAN NOT NULL DEFAULT FALSE,
+          locked BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at BIGINT NOT NULL,
+          expires_at BIGINT NOT NULL
+        )
+      `;
+      await sql`CREATE INDEX IF NOT EXISTS idx_payment_otp_order ON payment_otp_challenges (order_id, created_at DESC)`;
     } catch (err) {
-      console.error('[payments] Failed to ensure payment_transactions table in Neon:', err);
+      console.error('[payments] Failed to ensure payment tables in Neon:', err);
     }
   }
 
@@ -337,6 +360,102 @@ class RazorpayPaymentService {
       if (kept.length === 0) this.phoneOtpTimestamps.delete(phone);
       else this.phoneOtpTimestamps.set(phone, kept);
     }
+  }
+
+  private async saveOtpChallenge(ch: StoredOtpChallenge): Promise<void> {
+    this.otpChallenges.set(ch.challengeId, ch);
+    const sql = getNeonSql();
+    if (!sql) return;
+    try {
+      await sql`
+        INSERT INTO payment_otp_challenges (
+          challenge_id, order_id, buyer_id, to_phone_e164, masked_phone, method,
+          upi_id, method_detail, salt, otp_hash, delivery_channel, sms_sender,
+          attempts_used, max_attempts, consumed, locked, created_at, expires_at
+        ) VALUES (
+          ${ch.challengeId}, ${ch.orderId}, ${ch.buyerId}, ${ch.toPhoneE164}, ${ch.maskedPhone}, ${ch.method},
+          ${ch.upiId ?? null}, ${ch.methodDetail ?? null}, ${ch.salt}, ${ch.otpHash}, ${ch.deliveryChannel}, ${ch.smsSender},
+          ${ch.attemptsUsed}, ${ch.maxAttempts}, ${ch.consumed}, ${ch.locked}, ${ch.createdAt}, ${ch.expiresAt}
+        )
+        ON CONFLICT (challenge_id) DO UPDATE SET
+          attempts_used = EXCLUDED.attempts_used,
+          consumed = EXCLUDED.consumed,
+          locked = EXCLUDED.locked
+      `;
+    } catch (err) {
+      console.error('[payments/otp] Failed to persist OTP challenge to Neon:', err);
+    }
+  }
+
+  private rowToOtpChallenge(row: Record<string, unknown>): StoredOtpChallenge {
+    return {
+      challengeId: String(row.challenge_id),
+      orderId: String(row.order_id),
+      buyerId: String(row.buyer_id),
+      toPhoneE164: String(row.to_phone_e164),
+      maskedPhone: String(row.masked_phone),
+      method: sanitizeMethod(row.method),
+      upiId: row.upi_id ? String(row.upi_id) : undefined,
+      methodDetail: row.method_detail ? String(row.method_detail) : undefined,
+      salt: String(row.salt),
+      otpHash: String(row.otp_hash),
+      deliveryChannel: String(row.delivery_channel) === 'sms_live' ? 'sms_live' : 'sandbox_demo',
+      smsSender: String(row.sms_sender),
+      attemptsUsed: Number(row.attempts_used ?? 0),
+      maxAttempts: Number(row.max_attempts ?? OTP_MAX_ATTEMPTS),
+      consumed: Boolean(row.consumed),
+      locked: Boolean(row.locked),
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  private async findOtpChallenge(orderId: string, challengeId?: string): Promise<StoredOtpChallenge | undefined> {
+    if (challengeId && CHALLENGE_ID_RE.test(challengeId.trim())) {
+      const id = challengeId.trim();
+      const mem = this.otpChallenges.get(id);
+      if (mem && mem.orderId === orderId) return mem;
+      const sql = getNeonSql();
+      if (sql) {
+        try {
+          const rows = await sql`
+            SELECT * FROM payment_otp_challenges WHERE challenge_id = ${id} AND order_id = ${orderId} LIMIT 1
+          `;
+          if (rows.length > 0) {
+            const loaded = this.rowToOtpChallenge(rows[0] as Record<string, unknown>);
+            this.otpChallenges.set(loaded.challengeId, loaded);
+            return loaded;
+          }
+        } catch (err) {
+          console.error('[payments/otp] Failed to load OTP challenge from Neon:', err);
+        }
+      }
+      return undefined;
+    }
+
+    const sql = getNeonSql();
+    if (sql) {
+      try {
+        const rows = await sql`
+          SELECT * FROM payment_otp_challenges
+          WHERE order_id = ${orderId} AND consumed = FALSE
+          ORDER BY created_at DESC
+          LIMIT 1
+        `;
+        if (rows.length > 0) {
+          const loaded = this.rowToOtpChallenge(rows[0] as Record<string, unknown>);
+          this.otpChallenges.set(loaded.challengeId, loaded);
+          return loaded;
+        }
+      } catch (err) {
+        console.error('[payments/otp] Failed to query latest OTP challenge from Neon:', err);
+      }
+    }
+
+    const candidates = Array.from(this.otpChallenges.values())
+      .filter((c) => c.orderId === orderId && !c.consumed)
+      .sort((a, b) => b.createdAt - a.createdAt);
+    return candidates[0];
   }
 
   private checkPhoneRateLimit(e164: string): boolean {
@@ -828,6 +947,14 @@ class RazorpayPaymentService {
         ch.consumed = true;
       }
     }
+    const sql = getNeonSql();
+    if (sql) {
+      try {
+        await sql`UPDATE payment_otp_challenges SET consumed = TRUE WHERE order_id = ${tx.orderId} AND consumed = FALSE`;
+      } catch (err) {
+        console.error('[payments/otp] Failed to supersede previous OTP challenges in Neon:', err);
+      }
+    }
 
     const otp = String(crypto.randomInt(100000, 1000000));
     const salt = crypto.randomBytes(16).toString('hex');
@@ -860,7 +987,7 @@ class RazorpayPaymentService {
     }
 
     const now = Date.now();
-    this.otpChallenges.set(challengeId, {
+    const challenge: StoredOtpChallenge = {
       challengeId,
       orderId: tx.orderId,
       buyerId: tx.buyerId,
@@ -879,7 +1006,8 @@ class RazorpayPaymentService {
       locked: false,
       createdAt: now,
       expiresAt: now + OTP_TTL_MS,
-    });
+    };
+    await this.saveOtpChallenge(challenge);
 
     tx.customerPhone = toPhoneE164;
     tx.method = method;
@@ -969,19 +1097,7 @@ class RazorpayPaymentService {
       };
     }
 
-    let challenge: StoredOtpChallenge | undefined;
-    if (params.challengeId && CHALLENGE_ID_RE.test(params.challengeId.trim())) {
-      const candidate = this.otpChallenges.get(params.challengeId.trim());
-      if (candidate && candidate.orderId === tx.orderId) {
-        challenge = candidate;
-      }
-    } else {
-      // Lookup latest active challenge for this order (convenient for voice callers)
-      const candidates = Array.from(this.otpChallenges.values())
-        .filter((c) => c.orderId === tx.orderId && !c.consumed)
-        .sort((a, b) => b.createdAt - a.createdAt);
-      challenge = candidates[0];
-    }
+    const challenge = await this.findOtpChallenge(tx.orderId, params.challengeId);
 
     if (!challenge || challenge.consumed) {
       return {
@@ -992,6 +1108,7 @@ class RazorpayPaymentService {
     }
     if (challenge.expiresAt <= Date.now()) {
       challenge.consumed = true;
+      await this.saveOtpChallenge(challenge);
       return {
         ok: false,
         status: 401,
@@ -1000,6 +1117,7 @@ class RazorpayPaymentService {
     }
     if (challenge.locked || challenge.attemptsUsed >= challenge.maxAttempts) {
       challenge.locked = true;
+      await this.saveOtpChallenge(challenge);
       return {
         ok: false,
         status: 429,
@@ -1017,6 +1135,7 @@ class RazorpayPaymentService {
       if (attemptsLeft === 0) {
         challenge.locked = true;
       }
+      await this.saveOtpChallenge(challenge);
       return {
         ok: false,
         status: attemptsLeft === 0 ? 429 : 401,
@@ -1031,6 +1150,7 @@ class RazorpayPaymentService {
 
     // Consume immediately to prevent replay
     challenge.consumed = true;
+    await this.saveOtpChallenge(challenge);
 
     if (tx.status === 'paid') {
       return {

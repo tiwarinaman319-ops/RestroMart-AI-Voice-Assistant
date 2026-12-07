@@ -37,6 +37,11 @@ import {
   SEEDED_HISTORY_SESSIONS,
 } from './lib/initialSession';
 import { MicPcmCapture16k, PcmPlayer24k, playWavBase64 } from './lib/audioEngine';
+import {
+  connectDirectLiveTransport,
+  type LiveEventMessage,
+  type LiveTransport,
+} from './lib/directLiveClient';
 import { TopHeader } from './components/TopHeader';
 import { VoiceStage } from './components/VoiceStage';
 import { ConversationPanel } from './components/ConversationPanel';
@@ -80,7 +85,7 @@ function nowTraceTime(): string {
 }
 
 export default function App() {
-  const [view, setView] = useState<'assistant' | 'hub'>('assistant');
+  const [view, setView] = useState<'assistant' | 'hub'>('hub');
   const [hubTab, setHubTab] = useState<HubTab>('overview');
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
 
@@ -91,7 +96,7 @@ export default function App() {
     open: boolean;
     mode: AuthModalMode;
     role?: UserRole;
-  }>({ open: false, mode: 'signin' });
+  }>({ open: true, mode: 'signup' });
 
   const [paymentModal, setPaymentModal] = useState<{
     open: boolean;
@@ -142,7 +147,7 @@ export default function App() {
   const orbRef = useRef<HTMLDivElement>(null);
   const orbGlowRef = useRef<HTMLDivElement>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const liveTransportRef = useRef<LiveTransport | null>(null);
   const micRef = useRef<MicPcmCapture16k | null>(null);
   const playerRef = useRef<PcmPlayer24k | null>(null);
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -285,8 +290,8 @@ export default function App() {
       setCallState('live_listening');
     }
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'barge_in' }));
+    if (liveTransportRef.current) {
+      liveTransportRef.current.sendBargeIn();
     } else {
       void fetch('/api/metrics/barge-in', { method: 'POST' }).catch(() => undefined);
     }
@@ -353,16 +358,13 @@ export default function App() {
         playerRef.current.dispose();
         playerRef.current = null;
       }
-      if (wsRef.current) {
+      if (liveTransportRef.current) {
         try {
-          if (wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ type: 'stop' }));
-          }
-          wsRef.current.close();
+          liveTransportRef.current.close();
         } catch {
           // ignore
         }
-        wsRef.current = null;
+        liveTransportRef.current = null;
       }
       liveInputAccRef.current = '';
       liveOutputAccRef.current = '';
@@ -386,26 +388,10 @@ export default function App() {
     };
   }, [stopLiveCall, stopTtsAudio]);
 
-  // Start real bidirectional Gemini Live API voice call
+  // Start real bidirectional Gemini Live API voice call (WebSocket locally, ephemeral-token direct on serverless/Vercel)
   const startLiveCall = useCallback(async () => {
     stopTtsAudio();
     setCallState('connecting');
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const configuredWs = (import.meta.env.VITE_LIVE_WS_URL as string | undefined)?.trim();
-    let liveWsUrl = `${protocol}//${window.location.host}/api/live`;
-    if (configuredWs) {
-      try {
-        const parsed = new URL(configuredWs);
-        if (parsed.protocol === 'wss:' || parsed.protocol === 'ws:') {
-          liveWsUrl = parsed.toString();
-        }
-      } catch {
-        // Fall back to same-origin /api/live if invalid URL
-      }
-    }
-    const ws = new WebSocket(liveWsUrl);
-    wsRef.current = ws;
 
     const player = new PcmPlayer24k({
       onLevel: (lvl) => {
@@ -464,6 +450,207 @@ export default function App() {
       }
     };
 
+    const handleLiveEvent = async (msg: LiveEventMessage) => {
+      if (msg.type === 'ready') {
+        try {
+          const mic = new MicPcmCapture16k();
+          await mic.start({
+            deviceId: voiceSettings.inputDeviceId || undefined,
+            noiseSuppression: voiceSettings.noiseSuppression,
+            echoCancellation: voiceSettings.echoCancellation,
+            onChunk: (base64Pcm) => {
+              liveTransportRef.current?.sendAudio(base64Pcm);
+            },
+            onLevel: (lvl) => {
+              if (!isMutedRef.current) {
+                updateOrbAmplitude(lvl);
+              }
+            },
+            onSpeechStart: () => {
+              if (
+                voiceSettingsRef.current.bargeInEnabled &&
+                !isMutedRef.current &&
+                (callStateRef.current === 'live_speaking' || Boolean(speakingMsgIdRef.current))
+              ) {
+                handleBargeInInterrupt();
+              }
+            },
+          });
+          mic.setMuted(isMutedRef.current);
+          micRef.current = mic;
+          setCallState('live_listening');
+          void refreshAudioDevices();
+          showToast(`Live voice connected (${language.shortLabel} • ${voiceSettings.voiceName})`);
+        } catch {
+          showToast('Microphone unavailable — connected in voice-reply mode. Type in chat below.');
+          setCallState('live_listening');
+        }
+        return;
+      }
+
+      if (msg.type === 'audio' && msg.audio) {
+        player.enqueue(msg.audio);
+        return;
+      }
+
+      if (msg.type === 'input_transcript' && msg.text) {
+        liveInputAccRef.current += msg.text;
+        setLiveInputDraft(liveInputAccRef.current.trim());
+        return;
+      }
+
+      if (msg.type === 'output_transcript' && msg.text) {
+        flushUserTranscript();
+        liveOutputAccRef.current += msg.text;
+        setLiveOutputDraft(liveOutputAccRef.current.trim());
+        return;
+      }
+
+      if (msg.type === 'tool_trace' && msg.trace) {
+        setTraces((prev) => [msg.trace!, ...prev]);
+        if (msg.card) {
+          pendingLiveCardRef.current = msg.card;
+          if (msg.card.kind === 'payment_otp') {
+            if (msg.card.demoSmsPreview) {
+              setDemoSms(msg.card.demoSmsPreview);
+            }
+            if (msg.card.step === 'paid') {
+              setDemoSms(null);
+              setPaymentRefreshSeq((n) => n + 1);
+              showToast(
+                `OTP verified · Paid ₹${msg.card.amountInr.toLocaleString('en-IN')} (${msg.card.utrRef || msg.card.razorpayPaymentId || 'Razorpay'})`,
+              );
+            }
+          }
+        }
+        if (msg.suggestedPrompts?.length) {
+          setQuickPrompts(msg.suggestedPrompts);
+        }
+        if (msg.trace.toolName === 'verify_caller_identity') {
+          void refreshIdentity();
+        }
+        return;
+      }
+
+      if (msg.type === 'interrupted') {
+        player.interrupt();
+        resetOrbTransform();
+        flushAssistantTranscript();
+        return;
+      }
+
+      if (msg.type === 'turn_complete') {
+        flushUserTranscript();
+        flushAssistantTranscript();
+        return;
+      }
+
+      if (msg.type === 'interaction_status') {
+        if (msg.status === 'in_progress') {
+          setCallState('thinking');
+        } else if (msg.status === 'idle') {
+          flushUserTranscript();
+          flushAssistantTranscript();
+          setCallState('live_listening');
+        }
+        return;
+      }
+
+      if (msg.type === 'error') {
+        showToast(msg.message || 'Live voice session encountered an error.');
+        stopLiveCall('error');
+        return;
+      }
+
+      if (msg.type === 'closed') {
+        flushUserTranscript();
+        flushAssistantTranscript();
+        stopLiveCall('paused');
+      }
+    };
+
+    const startDirectSession = async () => {
+      try {
+        const transport = await connectDirectLiveTransport({
+          sessionId: sessionIdRef.current,
+          voiceName: voiceSettings.voiceName,
+          languageLabel: language.label,
+          liveThinking: voiceSettings.liveThinking,
+          sessionVars,
+          guardrails,
+          mockToolsOn,
+          mockScenario,
+          onEvent: (ev) => {
+            void handleLiveEvent(ev);
+          },
+        });
+        liveTransportRef.current = transport;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not start live voice session.');
+        stopLiveCall('error');
+      }
+    };
+
+    const configuredWs = (import.meta.env.VITE_LIVE_WS_URL as string | undefined)?.trim();
+    const isLocalHost =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+
+    if (!configuredWs && !isLocalHost) {
+      await startDirectSession();
+      return;
+    }
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    let liveWsUrl = `${protocol}//${window.location.host}/api/live`;
+    if (configuredWs) {
+      try {
+        const parsed = new URL(configuredWs);
+        if (parsed.protocol === 'wss:' || parsed.protocol === 'ws:') {
+          liveWsUrl = parsed.toString();
+        }
+      } catch {
+        // Fall back to same-origin /api/live if invalid URL
+      }
+    }
+
+    const ws = new WebSocket(liveWsUrl);
+    let wsReady = false;
+    let fellBack = false;
+
+    const wsTransport: LiveTransport = {
+      sendAudio: (base64Pcm) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
+        }
+      },
+      sendText: (text) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'text', text }));
+        }
+      },
+      sendBargeIn: () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'barge_in' }));
+        }
+      },
+      sendContextUpdate: (patch) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'context_update', ...patch }));
+        }
+      },
+      close: () => {
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'stop' }));
+          }
+          ws.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+    liveTransportRef.current = wsTransport;
+
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
@@ -480,145 +667,27 @@ export default function App() {
       );
     };
 
-    ws.onmessage = async (event) => {
+    ws.onmessage = (event) => {
       try {
-        const msg = JSON.parse(event.data as string) as {
-          type: string;
-          audio?: string;
-          text?: string;
-          message?: string;
-          status?: string;
-          trace?: ToolTraceEntry;
-          card?: InlineCardData;
-          suggestedPrompts?: string[];
-        };
-
+        const msg = JSON.parse(event.data as string) as LiveEventMessage;
         if (msg.type === 'ready') {
-          try {
-            const mic = new MicPcmCapture16k();
-            await mic.start({
-              deviceId: voiceSettings.inputDeviceId || undefined,
-              noiseSuppression: voiceSettings.noiseSuppression,
-              echoCancellation: voiceSettings.echoCancellation,
-              onChunk: (base64Pcm) => {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
-                }
-              },
-              onLevel: (lvl) => {
-                if (!isMutedRef.current) {
-                  updateOrbAmplitude(lvl);
-                }
-              },
-              onSpeechStart: () => {
-                if (
-                  voiceSettingsRef.current.bargeInEnabled &&
-                  !isMutedRef.current &&
-                  (callStateRef.current === 'live_speaking' || Boolean(speakingMsgIdRef.current))
-                ) {
-                  handleBargeInInterrupt();
-                }
-              },
-            });
-            mic.setMuted(isMutedRef.current);
-            micRef.current = mic;
-            setCallState('live_listening');
-            void refreshAudioDevices();
-            showToast(`Live voice connected (${language.shortLabel} • ${voiceSettings.voiceName})`);
-          } catch {
-            showToast('Microphone unavailable — connected in voice-reply mode. Type in chat below.');
-            setCallState('live_listening');
-          }
-          return;
+          wsReady = true;
         }
-
-        if (msg.type === 'audio' && msg.audio) {
-          player.enqueue(msg.audio);
-          return;
-        }
-
-        if (msg.type === 'input_transcript' && msg.text) {
-          liveInputAccRef.current += msg.text;
-          setLiveInputDraft(liveInputAccRef.current.trim());
-          return;
-        }
-
-        if (msg.type === 'output_transcript' && msg.text) {
-          flushUserTranscript();
-          liveOutputAccRef.current += msg.text;
-          setLiveOutputDraft(liveOutputAccRef.current.trim());
-          return;
-        }
-
-        if (msg.type === 'tool_trace' && msg.trace) {
-          setTraces((prev) => [msg.trace!, ...prev]);
-          if (msg.card) {
-            pendingLiveCardRef.current = msg.card;
-            if (msg.card.kind === 'payment_otp') {
-              if (msg.card.demoSmsPreview) {
-                setDemoSms(msg.card.demoSmsPreview);
-              }
-              if (msg.card.step === 'paid') {
-                setDemoSms(null);
-                setPaymentRefreshSeq((n) => n + 1);
-                showToast(
-                  `OTP verified · Paid ₹${msg.card.amountInr.toLocaleString('en-IN')} (${msg.card.utrRef || msg.card.razorpayPaymentId || 'Razorpay'})`,
-                );
-              }
-            }
-          }
-          if (msg.suggestedPrompts?.length) {
-            setQuickPrompts(msg.suggestedPrompts);
-          }
-          if (msg.trace.toolName === 'verify_caller_identity') {
-            void refreshIdentity();
-          }
-          return;
-        }
-
-        if (msg.type === 'interrupted') {
-          player.interrupt();
-          resetOrbTransform();
-          flushAssistantTranscript();
-          return;
-        }
-
-        if (msg.type === 'turn_complete') {
-          flushUserTranscript();
-          flushAssistantTranscript();
-          return;
-        }
-
-        if (msg.type === 'interaction_status') {
-          if (msg.status === 'in_progress') {
-            setCallState('thinking');
-          } else if (msg.status === 'idle') {
-            flushUserTranscript();
-            flushAssistantTranscript();
-            setCallState('live_listening');
-          }
-          return;
-        }
-
-        if (msg.type === 'error') {
-          showToast(msg.message || 'Live voice session encountered an error.');
-          stopLiveCall('error');
-          return;
-        }
-
-        if (msg.type === 'closed') {
-          flushUserTranscript();
-          flushAssistantTranscript();
-          stopLiveCall('paused');
-        }
+        void handleLiveEvent(msg);
       } catch {
         // ignore malformed frames
       }
     };
 
     ws.onerror = () => {
-      showToast('Could not connect to live voice socket. You can continue via text chat.');
-      stopLiveCall('error');
+      if (!wsReady && !fellBack) {
+        fellBack = true;
+        liveTransportRef.current = null;
+        void startDirectSession();
+      } else if (!fellBack) {
+        showToast('Could not connect to live voice socket. You can continue via text chat.');
+        stopLiveCall('error');
+      }
     };
   }, [
     stopTtsAudio,
@@ -669,18 +738,13 @@ export default function App() {
       mockToolsOn?: boolean;
       mockScenario?: MockScenario;
     }) => {
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'context_update',
-            languageLabel: patch.languageLabel ?? language.label,
-            sessionVars: patch.sessionVars ?? sessionVars,
-            guardrails: patch.guardrails ?? guardrails,
-            mockToolsOn: patch.mockToolsOn ?? mockToolsOn,
-            mockScenario: patch.mockScenario ?? mockScenario,
-          }),
-        );
-      }
+      liveTransportRef.current?.sendContextUpdate({
+        languageLabel: patch.languageLabel ?? language.label,
+        sessionVars: patch.sessionVars ?? sessionVars,
+        guardrails: patch.guardrails ?? guardrails,
+        mockToolsOn: patch.mockToolsOn ?? mockToolsOn,
+        mockScenario: patch.mockScenario ?? mockScenario,
+      });
     },
     [language.label, sessionVars, guardrails, mockToolsOn, mockScenario],
   );
@@ -1442,6 +1506,7 @@ export default function App() {
         role: user.role,
         businessName: user.businessName,
         buyerId: user.accountCode,
+        phone: user.phone || sessionVarsRef.current.phone,
         locality: user.locality,
         corridor: user.corridor,
       };
@@ -1484,130 +1549,196 @@ export default function App() {
         // Clear in-memory session even if network request fails
       }
     }
+    stopLiveCall('paused');
+    stopTtsAudio();
     await signOutGoogle();
     setAuthToken(null);
     setAuthUser(null);
-    setAuthModal((prev) => ({ ...prev, open: false }));
+    setAuthModal({ open: true, mode: 'signin' });
     setSessionVars(DEFAULT_SESSION_VARS);
     pushLiveContextUpdate({ sessionVars: DEFAULT_SESSION_VARS });
     void refreshIdentity(DEFAULT_SESSION_VARS.buyerId);
-    showToast('Signed out. Switched back to guest workspace.');
-  }, [authToken, pushLiveContextUpdate, refreshIdentity, showToast]);
+    showToast('Signed out.');
+  }, [authToken, pushLiveContextUpdate, refreshIdentity, showToast, stopLiveCall, stopTtsAudio]);
 
   const architectActiveCount = Object.values(guardrails).filter(Boolean).length;
   const isSpeakingAudio = callState === 'live_speaking' || Boolean(speakingMsgId);
 
   return (
-    <div className="min-h-screen lg:h-screen flex flex-col bg-light-background dark:bg-dark-background text-light-on-background dark:text-dark-on-background overflow-x-hidden">
-      <TopHeader
-        view={view}
-        activeDrawer={activeDrawer}
-        corridor={sessionVars.corridor}
-        mockToolsOn={mockToolsOn}
-        architectActiveCount={architectActiveCount}
-        traceCount={traces.length}
-        authUser={authUser}
-        onBackClick={() => {
-          setActiveDrawer(null);
-          setView((v) => (v === 'assistant' ? 'hub' : 'assistant'));
-        }}
-        onToggleDrawer={(drawer) => {
-          if (drawer === 'voice') void refreshAudioDevices();
-          setActiveDrawer((curr) => (curr === drawer ? null : drawer));
-        }}
-        onSelectCorridor={handleSelectCorridor}
-        onToggleMockTools={handleToggleMockTools}
-        onOpenAuth={handleOpenAuth}
-        onOpenVendors={handleOpenVendors}
-        onLogout={handleLogout}
-      />
+    <div className="min-h-[100dvh] lg:h-[100dvh] flex flex-col bg-light-background dark:bg-dark-background text-light-on-background dark:text-dark-on-background overflow-x-hidden">
+      {!authUser ? (
+        <>
+          <header className="h-14 bg-light-surface dark:bg-dark-surface border-b border-light-outline-variant dark:border-dark-outline-variant px-4 lg:px-6 flex items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full border-2 border-status-online inline-block shrink-0" aria-hidden="true" />
+              <span className="font-headline text-title-sm text-light-on-surface dark:text-dark-on-surface truncate">
+                RestroMart AI
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenAuth('signin')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-low text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container font-label text-label-lg transition-colors cursor-pointer"
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenAuth('signup')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary hover:opacity-90 font-label text-label-lg transition-opacity cursor-pointer"
+              >
+                Sign up
+              </button>
+            </div>
+          </header>
 
-      {view === 'hub' ? (
-        <ProcurementHub
-          activeTab={hubTab}
-          onTabChange={setHubTab}
-          sessionId={sessionIdRef.current}
-          sessionVars={sessionVars}
-          identity={identity}
-          authUser={authUser}
-          authToken={authToken}
-          onOpenAuth={(mode, role) => handleOpenAuth(mode, role)}
-          onVerifyIdentity={handleVerifyIdentity}
-          onReturnToAssistant={(prefill) => {
-            setView('assistant');
-            if (prefill) {
-              void handleSubmitMessage(prefill);
-            }
-          }}
-          onRunScenarioInAssistant={handleRunScenarioInAssistant}
-          onSettleInvoice={(invoiceId) => handleSettleKhata(null, invoiceId)}
-          onOpenRazorpay={handleOpenRazorpay}
-          paymentRefreshSeq={paymentRefreshSeq}
-          onNotify={showToast}
-        />
+          <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+            <div className="w-full max-w-lg rounded-[16px] bg-light-surface dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-6 sm:p-8 shadow-sm text-center space-y-5">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-light-surface-container dark:bg-dark-surface-container font-mono text-[11px] uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                <span className="w-2 h-2 rounded-full bg-status-online" aria-hidden="true" />
+                Account Required
+              </div>
+              <div className="space-y-2">
+                <h1 className="font-headline text-headline-md sm:text-headline-lg text-light-on-surface dark:text-dark-on-surface">
+                  RestroMart AI Procurement Desk
+                </h1>
+                <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Sign up or sign in to access your restaurant procurement dashboard, verified wholesale vendors, Khata credit ledger, and multilingual Gemini voice assistant.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleOpenAuth('signup')}
+                  className="h-11 px-6 rounded-full bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-lg hover:opacity-90 transition-opacity cursor-pointer"
+                >
+                  Create Account (Sign Up)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenAuth('signin')}
+                  className="h-11 px-6 rounded-full border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface font-label text-label-lg hover:bg-light-surface-container dark:hover:bg-dark-surface-container transition-colors cursor-pointer"
+                >
+                  Sign In
+                </button>
+              </div>
+            </div>
+          </main>
+        </>
       ) : (
-        <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
-          <VoiceStage
-            callState={callState}
-            isMuted={isMuted}
-            isSpeakingAudio={isSpeakingAudio}
-            language={language}
-            toastMessage={toastMessage}
-            voiceSettings={voiceSettings}
-            audioDevices={audioDevices}
-            orbRef={orbRef}
-            orbGlowRef={orbGlowRef}
-            onToggleCall={handleToggleCall}
-            onToggleMute={handleToggleMute}
-            onBargeInInterrupt={handleBargeInInterrupt}
-            onSelectLanguage={handleSelectLanguage}
-            onUpdateVoiceSettings={(patch) => {
-              setVoiceSettings((prev) => ({ ...prev, ...patch }));
-              if (patch.autoSpeakReplies !== undefined) {
-                showToast(
-                  patch.autoSpeakReplies
-                    ? 'Auto-speak replies enabled (Gemini TTS)'
-                    : 'Auto-speak replies disabled',
-                );
-              }
+        <>
+          <TopHeader
+            view={view}
+            activeDrawer={activeDrawer}
+            corridor={sessionVars.corridor}
+            mockToolsOn={mockToolsOn}
+            architectActiveCount={architectActiveCount}
+            traceCount={traces.length}
+            authUser={authUser}
+            onBackClick={() => {
+              setActiveDrawer(null);
+              setView((v) => (v === 'assistant' ? 'hub' : 'assistant'));
             }}
-            onRefreshDevices={() => void refreshAudioDevices()}
-            onOpenFullVoiceSettings={() => setActiveDrawer('voice')}
+            onToggleDrawer={(drawer) => {
+              if (drawer === 'voice') void refreshAudioDevices();
+              setActiveDrawer((curr) => (curr === drawer ? null : drawer));
+            }}
+            onSelectCorridor={handleSelectCorridor}
+            onToggleMockTools={handleToggleMockTools}
+            onOpenAuth={handleOpenAuth}
+            onOpenVendors={handleOpenVendors}
+            onLogout={handleLogout}
           />
 
-          <ConversationPanel
-            callState={callState}
-            messages={messages}
-            liveInputDraft={liveInputDraft}
-            liveOutputDraft={liveOutputDraft}
-            quickPrompts={quickPrompts}
-            composerValue={composerValue}
-            isSending={isSending}
-            speakingMsgId={speakingMsgId}
-            language={language}
-            onComposerChange={setComposerValue}
-            onSubmitMessage={(text) => void handleSubmitMessage(text)}
-            onResetConversation={handleResetConversation}
-            onLoadSampleSos={handleLoadSampleSos}
-            onSpeakMessage={(id, text) => void speakMessage(id, text)}
-            onUpdateCard={handleUpdateCard}
-            onBroadcastSos={handleBroadcastSos}
-            onAcceptSosBid={handleAcceptSosBid}
-            onSettleKhata={(msgId, invId) => handleSettleKhata(msgId, invId)}
-            onVerifyPin={handleVerifyPin}
-            onConfirmDealChat={handleConfirmDealChat}
-            onVerifyIdentity={handleVerifyIdentity}
-            onBookSlotDirect={handleBookSlotDirect}
-            onConfirmCancelBooking={handleConfirmCancelBooking}
-            onEscalateHuman={handleEscalateHuman}
-            onSmsPreview={(sms) => setDemoSms(sms)}
-            onOpenRazorpayOrder={(orderId) => {
-              void handleOpenRazorpay({ orderId });
-            }}
-            onPaymentOtpCaptured={handlePaymentCaptured}
-            onNotify={showToast}
-          />
-        </main>
+          {view === 'hub' ? (
+            <ProcurementHub
+              activeTab={hubTab}
+              onTabChange={setHubTab}
+              sessionId={sessionIdRef.current}
+              sessionVars={sessionVars}
+              identity={identity}
+              authUser={authUser}
+              authToken={authToken}
+              onOpenAuth={(mode, role) => handleOpenAuth(mode, role)}
+              onVerifyIdentity={handleVerifyIdentity}
+              onReturnToAssistant={(prefill) => {
+                setView('assistant');
+                if (prefill) {
+                  void handleSubmitMessage(prefill);
+                }
+              }}
+              onRunScenarioInAssistant={handleRunScenarioInAssistant}
+              onSettleInvoice={(invoiceId) => handleSettleKhata(null, invoiceId)}
+              onOpenRazorpay={handleOpenRazorpay}
+              paymentRefreshSeq={paymentRefreshSeq}
+              onNotify={showToast}
+            />
+          ) : (
+            <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+              <VoiceStage
+                callState={callState}
+                isMuted={isMuted}
+                isSpeakingAudio={isSpeakingAudio}
+                language={language}
+                toastMessage={toastMessage}
+                voiceSettings={voiceSettings}
+                audioDevices={audioDevices}
+                orbRef={orbRef}
+                orbGlowRef={orbGlowRef}
+                onToggleCall={handleToggleCall}
+                onToggleMute={handleToggleMute}
+                onBargeInInterrupt={handleBargeInInterrupt}
+                onSelectLanguage={handleSelectLanguage}
+                onUpdateVoiceSettings={(patch) => {
+                  setVoiceSettings((prev) => ({ ...prev, ...patch }));
+                  if (patch.autoSpeakReplies !== undefined) {
+                    showToast(
+                      patch.autoSpeakReplies
+                        ? 'Auto-speak replies enabled (Gemini TTS)'
+                        : 'Auto-speak replies disabled',
+                    );
+                  }
+                }}
+                onRefreshDevices={() => void refreshAudioDevices()}
+                onOpenFullVoiceSettings={() => setActiveDrawer('voice')}
+              />
+
+              <ConversationPanel
+                callState={callState}
+                messages={messages}
+                liveInputDraft={liveInputDraft}
+                liveOutputDraft={liveOutputDraft}
+                quickPrompts={quickPrompts}
+                composerValue={composerValue}
+                isSending={isSending}
+                speakingMsgId={speakingMsgId}
+                language={language}
+                onComposerChange={setComposerValue}
+                onSubmitMessage={(text) => void handleSubmitMessage(text)}
+                onResetConversation={handleResetConversation}
+                onLoadSampleSos={handleLoadSampleSos}
+                onSpeakMessage={(id, text) => void speakMessage(id, text)}
+                onUpdateCard={handleUpdateCard}
+                onBroadcastSos={handleBroadcastSos}
+                onAcceptSosBid={handleAcceptSosBid}
+                onSettleKhata={(msgId, invId) => handleSettleKhata(msgId, invId)}
+                onVerifyPin={handleVerifyPin}
+                onConfirmDealChat={handleConfirmDealChat}
+                onVerifyIdentity={handleVerifyIdentity}
+                onBookSlotDirect={handleBookSlotDirect}
+                onConfirmCancelBooking={handleConfirmCancelBooking}
+                onEscalateHuman={handleEscalateHuman}
+                onSmsPreview={(sms) => setDemoSms(sms)}
+                onOpenRazorpayOrder={(orderId) => {
+                  void handleOpenRazorpay({ orderId });
+                }}
+                onPaymentOtpCaptured={handlePaymentCaptured}
+                onNotify={showToast}
+              />
+            </main>
+          )}
+        </>
       )}
 
       <WorkspaceDrawers

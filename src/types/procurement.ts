@@ -16,6 +16,7 @@ export interface SessionVars {
   role: UserRole;
   businessName: string;
   buyerId: string;
+  phone?: string;
   locality: string;
   radiusKm: string;
   deliverySlaMins: number;

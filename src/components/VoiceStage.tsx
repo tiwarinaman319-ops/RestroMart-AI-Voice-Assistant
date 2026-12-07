@@ -81,7 +81,7 @@ export function VoiceStage({
   return (
     <section
       aria-label="Voice Assistant Stage"
-      className="lg:col-span-7 voice-stage-bg flex flex-col items-center justify-between py-8 px-6 min-h-[480px] lg:min-h-0 lg:h-[calc(100vh-3.5rem)] relative select-none"
+      className="lg:col-span-7 voice-stage-bg flex flex-col items-center justify-between py-5 sm:py-8 px-4 sm:px-6 min-h-[380px] sm:min-h-[480px] lg:min-h-0 lg:h-[calc(100dvh-3.5rem)] relative select-none"
     >
       {/* Top Floating Toast Slot (hidden unless triggered) */}
       <div className="w-full flex justify-center min-h-[32px]">
@@ -111,7 +111,7 @@ export function VoiceStage({
 
           <div
             ref={orbRef}
-            className={`w-64 h-64 sm:w-72 sm:h-72 rounded-full voice-orb relative overflow-hidden transition-transform duration-150 ease-out ${
+            className={`w-52 h-52 sm:w-72 sm:h-72 rounded-full voice-orb relative overflow-hidden transition-transform duration-150 ease-out ${
               isOrbBreathing && !isLiveConnected ? 'voice-orb-active' : ''
             }`}
           >

@@ -22,11 +22,13 @@
       "vendorName": "Annapurna Roti Kendra",
       "amountInr": 3990,
       "creditDays": 7,
-      "dueInDays": 6,
+      "dueInDays": 0,
       "dueDate": "11 Dec 2026",
-      "status": "due",
+      "status": "settled",
       "upiId": "annapurnaroti@ybl",
-      "itemsSummary": "950 Fresh Phulka Chapatis (weeknight banquet dispatches)"
+      "itemsSummary": "950 Fresh Phulka Chapatis (weeknight banquet dispatches)",
+      "utrRef": "UTR634700927738",
+      "settledAt": "03:18 pm"
     },
     {
       "id": "KHT-2026-8796",
@@ -94,6 +96,18 @@
       "createdAt": "Today, 12:12 PM"
     },
     {
+      "orderId": "RM-ORD-9281",
+      "ownerBuyerId": "RM-BUY-2026-0412",
+      "vendorName": "Shree Ganesh Mandi",
+      "itemSummary": "20 kg Mangoes @ ₹39.48/kg",
+      "totalInr": 790,
+      "etaMins": 24,
+      "status": "dispatched",
+      "pin": "7803",
+      "locality": "Vasai East",
+      "createdAt": "Just now"
+    },
+    {
       "orderId": "RM-ORD-9625",
       "ownerBuyerId": "RM-BUY-2026-0412",
       "vendorName": "Annapurna Roti Kendra",
@@ -137,7 +151,7 @@
       "window": "5:00 PM – 6:00 PM",
       "label": "Today · 5:00 PM – 6:00 PM",
       "corridor": "main",
-      "capacityLeft": 3,
+      "capacityLeft": 2,
       "status": "available"
     },
     {
@@ -164,8 +178,8 @@
       "window": "7:00 AM – 8:00 AM",
       "label": "Tomorrow · 7:00 AM – 8:00 AM",
       "corridor": "main",
-      "capacityLeft": 2,
-      "status": "available"
+      "capacityLeft": 0,
+      "status": "full"
     },
     {
       "id": "SLOT-TMR-1000",
@@ -173,7 +187,7 @@
       "window": "10:00 AM – 11:00 AM",
       "label": "Tomorrow · 10:00 AM – 11:00 AM",
       "corridor": "main",
-      "capacityLeft": 3,
+      "capacityLeft": 2,
       "status": "available"
     }
   ],
@@ -195,6 +209,22 @@
       "updatedAt": "Today, 08:30 AM"
     },
     {
+      "bookingId": "BK-2026-8937",
+      "receiptId": "RCP-393381",
+      "ownerBuyerId": "RM-BUY-2026-0412",
+      "vendorName": "Shree Ganesh Mandi",
+      "item": "Indore Chipsona Potatoes",
+      "quantity": 30,
+      "unit": "kg",
+      "totalInr": 720,
+      "slotId": "SLOT-TDY-1700",
+      "slotLabel": "Today · 5:00 PM – 6:00 PM",
+      "locality": "Vasai East",
+      "status": "confirmed",
+      "createdAt": "Today, 03:17 pm",
+      "updatedAt": "Today, 03:17 pm"
+    },
+    {
       "bookingId": "BK-2026-8163",
       "receiptId": "CXL-335486",
       "ownerBuyerId": "RM-BUY-2026-0412",
@@ -210,6 +240,22 @@
       "cancellationReason": "Automated test verification",
       "createdAt": "Today, 10:35 am",
       "updatedAt": "Today, 10:35 am"
+    },
+    {
+      "bookingId": "BK-2026-7938",
+      "receiptId": "RCP-901730",
+      "ownerBuyerId": "RM-BUY-2026-7712",
+      "vendorName": "Shree Ganesh Mandi",
+      "item": "Indore Chipsona Potatoes",
+      "quantity": 2,
+      "unit": "kg",
+      "totalInr": 48,
+      "slotId": "SLOT-TMR-0700",
+      "slotLabel": "Tomorrow · 7:00 AM – 8:00 AM",
+      "locality": "Vasai East",
+      "status": "confirmed",
+      "createdAt": "Today, 04:42 pm",
+      "updatedAt": "Today, 04:42 pm"
     },
     {
       "bookingId": "BK-2026-7716",
@@ -228,6 +274,22 @@
       "updatedAt": "Today, 02:49 pm"
     },
     {
+      "bookingId": "BK-2026-6968",
+      "receiptId": "RCP-508554",
+      "ownerBuyerId": "RM-BUY-2026-7712",
+      "vendorName": "Shree Ganesh Mandi",
+      "item": "Indore Chipsona Potatoes",
+      "quantity": 20,
+      "unit": "kg",
+      "totalInr": 480,
+      "slotId": "SLOT-TMR-1000",
+      "slotLabel": "Tomorrow · 10:00 AM – 11:00 AM",
+      "locality": "Vasai East",
+      "status": "confirmed",
+      "createdAt": "Today, 04:43 pm",
+      "updatedAt": "Today, 04:43 pm"
+    },
+    {
       "bookingId": "BK-2026-6951",
       "receiptId": "RCP-295663",
       "ownerBuyerId": "RM-BUY-2026-7712",
@@ -242,6 +304,22 @@
       "status": "confirmed",
       "createdAt": "Today, 02:59 pm",
       "updatedAt": "Today, 02:59 pm"
+    },
+    {
+      "bookingId": "BK-2026-6605",
+      "receiptId": "RCP-927797",
+      "ownerBuyerId": "RM-BUY-2026-0412",
+      "vendorName": "Shree Ganesh Mandi",
+      "item": "Indore Chipsona Potatoes",
+      "quantity": 20,
+      "unit": "kg",
+      "totalInr": 480,
+      "slotId": "SLOT-TMR-0700",
+      "slotLabel": "Tomorrow · 7:00 AM – 8:00 AM",
+      "locality": "Vasai East",
+      "status": "confirmed",
+      "createdAt": "Today, 03:36 pm",
+      "updatedAt": "Today, 03:36 pm"
     },
     {
       "bookingId": "BK-2026-6400",
@@ -479,6 +557,89 @@
   "polls": [
     {
       "kind": "sos",
+      "pollId": "SOS-2630",
+      "item": "Fresh Malai Paneer",
+      "quantity": 15,
+      "unit": "kg",
+      "targetPrice": 324,
+      "locality": "Vasai East",
+      "radiusLabel": "1–5 km",
+      "ttlMinutes": 30,
+      "matchedVendors": 2,
+      "status": "live",
+      "expiresAt": "2026-12-05T11:40:10.672Z",
+      "bids": [
+        {
+          "id": "bid-SOS-2630-1",
+          "note": "Chilled morning batch • vacuum sealed",
+          "rating": 4.9,
+          "etaMins": 20,
+          "vendorId": "vnd-dairy",
+          "verified": true,
+          "distanceKm": 1.7,
+          "receivedAt": "11:10:12",
+          "vendorName": "Sahyadri Dairy Co.",
+          "pricePerUnit": 320
+        },
+        {
+          "id": "bid-SOS-2630-2",
+          "note": "Firm tandoor block • free delivery",
+          "rating": 4.6,
+          "etaMins": 29,
+          "vendorId": "vnd-gokul",
+          "verified": true,
+          "distanceKm": 3.6,
+          "receivedAt": "11:10:14",
+          "vendorName": "Gokul HoReCa Dairy",
+          "pricePerUnit": 314
+        }
+      ]
+    },
+    {
+      "kind": "sos",
+      "pollId": "SOS-4120",
+      "item": "fresh chapatis",
+      "quantity": 150,
+      "unit": "pc",
+      "targetPrice": 4.5,
+      "locality": "Vasai East",
+      "radiusLabel": "1–5 km",
+      "ttlMinutes": 30,
+      "matchedVendors": 2,
+      "status": "accepted",
+      "expiresAt": "2026-12-05T11:19:21.767Z",
+      "bids": [
+        {
+          "id": "bid-SOS-4120-1",
+          "note": "Hot-packed in foil thermo boxes • ready on tawa",
+          "rating": 4.8,
+          "etaMins": 22,
+          "vendorId": "vnd-annapurna",
+          "verified": true,
+          "distanceKm": 1.9,
+          "receivedAt": "10:49:23",
+          "vendorName": "Annapurna Roti Kendra",
+          "pricePerUnit": 4.2
+        },
+        {
+          "id": "bid-SOS-4120-2",
+          "note": "Soft chakki atta • rider assigned",
+          "rating": 4.6,
+          "etaMins": 26,
+          "vendorId": "vnd-swadisht",
+          "verified": true,
+          "distanceKm": 2.8,
+          "receivedAt": "10:49:25",
+          "vendorName": "Swadisht Tawa Express",
+          "pricePerUnit": 4.4
+        }
+      ],
+      "acceptedBidId": "bid-SOS-4120-1",
+      "handoverPin": "2203",
+      "orderId": "RM-ORD-9625"
+    },
+    {
+      "kind": "sos",
       "pollId": "SOS-3144",
       "item": "fresh red onions",
       "quantity": 25,
@@ -588,86 +749,45 @@
     },
     {
       "kind": "sos",
-      "pollId": "SOS-2630",
-      "item": "Fresh Malai Paneer",
-      "quantity": 15,
+      "pollId": "SOS-2241",
+      "item": "Mangoes",
+      "quantity": 20,
       "unit": "kg",
-      "targetPrice": 324,
+      "targetPrice": 42,
       "locality": "Vasai East",
-      "radiusLabel": "1–5 km",
-      "ttlMinutes": 30,
-      "matchedVendors": 2,
-      "status": "live",
-      "expiresAt": "2026-12-05T11:40:10.672Z",
-      "bids": [
-        {
-          "id": "bid-SOS-2630-1",
-          "note": "Chilled morning batch • vacuum sealed",
-          "rating": 4.9,
-          "etaMins": 20,
-          "vendorId": "vnd-dairy",
-          "verified": true,
-          "distanceKm": 1.7,
-          "receivedAt": "11:10:12",
-          "vendorName": "Sahyadri Dairy Co.",
-          "pricePerUnit": 320
-        },
-        {
-          "id": "bid-SOS-2630-2",
-          "note": "Firm tandoor block • free delivery",
-          "rating": 4.6,
-          "etaMins": 29,
-          "vendorId": "vnd-gokul",
-          "verified": true,
-          "distanceKm": 3.6,
-          "receivedAt": "11:10:14",
-          "vendorName": "Gokul HoReCa Dairy",
-          "pricePerUnit": 314
-        }
-      ]
-    },
-    {
-      "kind": "sos",
-      "pollId": "SOS-4120",
-      "item": "fresh chapatis",
-      "quantity": 150,
-      "unit": "pc",
-      "targetPrice": 4.5,
-      "locality": "Vasai East",
-      "radiusLabel": "1–5 km",
+      "radiusLabel": "1–5km",
       "ttlMinutes": 30,
       "matchedVendors": 2,
       "status": "accepted",
-      "expiresAt": "2026-12-05T11:19:21.767Z",
       "bids": [
         {
-          "id": "bid-SOS-4120-1",
-          "note": "Hot-packed in foil thermo boxes • ready on tawa",
-          "rating": 4.8,
-          "etaMins": 22,
-          "vendorId": "vnd-annapurna",
+          "id": "bid-SOS-2241-1",
+          "note": "Sorted Grade A • rider standing by",
+          "rating": 4.9,
+          "etaMins": 24,
+          "vendorId": "vnd-ganesh",
           "verified": true,
-          "distanceKm": 1.9,
-          "receivedAt": "10:49:23",
-          "vendorName": "Annapurna Roti Kendra",
-          "pricePerUnit": 4.2
+          "distanceKm": 2.1,
+          "receivedAt": "17:43:48",
+          "vendorName": "Shree Ganesh Mandi",
+          "pricePerUnit": 39.48
         },
         {
-          "id": "bid-SOS-4120-2",
-          "note": "Soft chakki atta • rider assigned",
-          "rating": 4.6,
-          "etaMins": 26,
-          "vendorId": "vnd-swadisht",
+          "id": "bid-SOS-2241-2",
+          "note": "Fresh crate • accepts 7-day Khata",
+          "rating": 4.7,
+          "etaMins": 29,
+          "vendorId": "vnd-sahyadri-veg",
           "verified": true,
-          "distanceKm": 2.8,
-          "receivedAt": "10:49:25",
-          "vendorName": "Swadisht Tawa Express",
-          "pricePerUnit": 4.4
+          "distanceKm": 3.2,
+          "receivedAt": "17:43:50",
+          "vendorName": "Sahyadri Agro Wholesale",
+          "pricePerUnit": 41.16
         }
       ],
-      "acceptedBidId": "bid-SOS-4120-1",
-      "handoverPin": "2203",
-      "orderId": "RM-ORD-9625"
+      "acceptedBidId": "bid-SOS-2241-1",
+      "handoverPin": "7803",
+      "orderId": "RM-ORD-9281"
     }
   ],
   "deals": []

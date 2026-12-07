@@ -75,6 +75,17 @@ const ttsAi = new GoogleGenAI({
   },
 });
 
+// Ephemeral token provisioning for browser-direct Gemini Live API (used on serverless hosts like Vercel)
+const liveTokenAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1alpha',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
 const DEFAULT_SESSION_VARS: SessionVars = {
   role: 'BUYER',
   businessName: 'Hotel Royal Palace',
@@ -1687,6 +1698,135 @@ async function buildExpressApp(): Promise<express.Express> {
       res.json({ audioBase64, mimeType: 'audio/wav' });
     } catch (err) {
       console.error('[/api/tts] Gemini TTS error:', err);
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  /* --- Serverless-compatible Gemini Live Ephemeral Token & Tool Execution --- */
+  app.post('/api/live-token', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        const err = formatApiError(new Error('Missing GEMINI_API_KEY'));
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+
+      const {
+        sessionId: rawSessionId,
+        voiceName = 'Zephyr',
+        languageLabel = 'English',
+        liveThinking = 'fast',
+        sessionVars: rawVars = DEFAULT_SESSION_VARS,
+        guardrails: rawGuardrails = DEFAULT_GUARDRAILS,
+      } = req.body ?? {};
+
+      const sessionId = sanitizeSessionId(rawSessionId);
+      const sessionVars: SessionVars = {
+        ...DEFAULT_SESSION_VARS,
+        ...rawVars,
+        buyerId: sanitizeBuyerId(rawVars?.buyerId),
+      };
+      const guardrails: ArchitectGuardrails = {
+        ...DEFAULT_GUARDRAILS,
+        ...rawGuardrails,
+      };
+      const useLowThinking = liveThinking === 'low';
+      const callerVerified = procurementStore.getIdentityState(sessionId, sessionVars.buyerId).verified;
+
+      const systemInstruction = buildSystemInstruction({
+        sessionVars,
+        languageLabel: String(languageLabel || 'English'),
+        guardrails,
+        callerVerified,
+        forVoice: true,
+      });
+      const functionDeclarations = getProcurementFunctionDeclarations(useLowThinking);
+
+      const now = Date.now();
+      const expireTime = new Date(now + 30 * 60 * 1000).toISOString();
+      const newSessionExpireTime = new Date(now + 2 * 60 * 1000).toISOString();
+
+      const authToken = await liveTokenAi.authTokens.create({
+        config: {
+          uses: 1,
+          expireTime,
+          newSessionExpireTime,
+        },
+      });
+
+      if (!authToken?.name) {
+        res.status(502).json({ error: 'Could not mint ephemeral Live API token.' });
+        return;
+      }
+
+      res.json({
+        token: authToken.name,
+        model: 'gemini-4-live',
+        voiceName: String(voiceName || 'Zephyr'),
+        useLowThinking,
+        systemInstruction,
+        functionDeclarations,
+      });
+    } catch (err) {
+      console.error('[/api/live-token] Error creating ephemeral token:', err);
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post('/api/live-tool', async (req, res) => {
+    try {
+      const {
+        name,
+        args,
+        sessionId: rawSessionId,
+        sessionVars: rawVars = DEFAULT_SESSION_VARS,
+        guardrails: rawGuardrails = DEFAULT_GUARDRAILS,
+        mockToolsOn = false,
+        mockScenario = 'default',
+      } = req.body ?? {};
+
+      if (typeof name !== 'string' || !name.trim()) {
+        res.status(400).json({ error: 'Tool name is required.' });
+        return;
+      }
+
+      const sessionId = sanitizeSessionId(rawSessionId);
+      const sessionVars: SessionVars = {
+        ...DEFAULT_SESSION_VARS,
+        ...rawVars,
+        buyerId: sanitizeBuyerId(rawVars?.buyerId),
+      };
+      const guardrails: ArchitectGuardrails = {
+        ...DEFAULT_GUARDRAILS,
+        ...rawGuardrails,
+      };
+
+      const out = await executeProcurementToolAsync(
+        name.trim(),
+        (args && typeof args === 'object' ? args : undefined) as Record<string, unknown> | undefined,
+        {
+          source: 'live',
+          sessionId,
+          sessionVars,
+          guardrails,
+          mockToolsOn: Boolean(mockToolsOn),
+          mockScenario: (mockScenario || 'default') as MockScenario,
+        },
+      );
+
+      res.json({
+        trace: out.trace,
+        card: out.card,
+        suggestedPrompts: out.suggestedPrompts,
+        response: out.response,
+        identity: out.identityChanged
+          ? procurementStore.getIdentityState(sessionId, sessionVars.buyerId)
+          : undefined,
+      });
+    } catch (err) {
+      console.error('[/api/live-tool] Error executing tool:', err);
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }

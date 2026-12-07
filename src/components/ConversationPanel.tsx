@@ -165,7 +165,7 @@ export function ConversationPanel({
   return (
     <aside
       aria-label="Conversation and Agent Actions"
-      className="lg:col-span-5 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-t lg:border-t-0 lg:border-l border-light-outline-variant dark:border-dark-outline-variant flex flex-col justify-between p-6 min-h-[520px] lg:min-h-0 lg:h-[calc(100vh-3.5rem)]"
+      className="lg:col-span-5 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-t lg:border-t-0 lg:border-l border-light-outline-variant dark:border-dark-outline-variant flex flex-col justify-between p-4 sm:p-6 min-h-[420px] sm:min-h-[520px] lg:min-h-0 lg:h-[calc(100dvh-3.5rem)]"
     >
       {/* Top Call Status */}
       <div className="flex items-center justify-center pb-4 shrink-0">

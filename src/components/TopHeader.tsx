@@ -37,6 +37,7 @@ export function TopHeader({
 }: TopHeaderProps) {
   const [corridorOpen, setCorridorOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const accountRef = useRef<HTMLDivElement>(null);
@@ -56,9 +57,10 @@ export function TopHeader({
       if (e.key === 'Escape') {
         setCorridorOpen(false);
         setAccountOpen(false);
+        setMobileMenuOpen(false);
       }
     };
-    if (corridorOpen || accountOpen) {
+    if (corridorOpen || accountOpen || mobileMenuOpen) {
       document.addEventListener('mousedown', onDocClick);
       document.addEventListener('keydown', onKeyDown);
     }
@@ -66,7 +68,7 @@ export function TopHeader({
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [corridorOpen, accountOpen]);
+  }, [corridorOpen, accountOpen, mobileMenuOpen]);
 
   const initials = authUser
     ? authUser.fullName
@@ -77,14 +79,29 @@ export function TopHeader({
         .join('') || 'RM'
     : '';
 
-  const btnBase =
-    'inline-flex items-center gap-1 px-2 py-1 rounded-[8px] text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container transition-colors duration-120 ease-out whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent';
+  const btnStyle =
+    'items-center gap-1 px-2 py-1 rounded-[8px] text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container transition-colors duration-120 ease-out whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent';
+  const btnBase = `inline-flex ${btnStyle}`;
   const activeBg = 'bg-light-surface-container dark:bg-dark-surface-container';
 
   return (
-    <header className="h-14 bg-light-surface dark:bg-dark-surface border-b border-light-outline-variant dark:border-dark-outline-variant px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0 relative z-30">
+    <>
+    <header className="h-14 bg-light-surface dark:bg-dark-surface border-b border-light-outline-variant dark:border-dark-outline-variant px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2 sm:gap-4 shrink-0 relative z-30">
       {/* Left Navigation & Tools */}
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(true)}
+          className={btnBase}
+          aria-label="Open navigation sidebar"
+          aria-expanded={mobileMenuOpen}
+          title="Open menu & tools sidebar"
+        >
+          <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+            menu
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={onBackClick}
@@ -100,14 +117,14 @@ export function TopHeader({
         </button>
 
         <span
-          className="h-4 w-px bg-light-outline-variant dark:bg-dark-outline-variant shrink-0"
+          className="hidden lg:inline-block h-4 w-px bg-light-outline-variant dark:bg-dark-outline-variant shrink-0"
           aria-hidden="true"
         />
 
         <button
           type="button"
           onClick={() => onToggleDrawer('history')}
-          className={`hidden sm:inline-flex ${btnBase} ${activeDrawer === 'history' ? activeBg : ''}`}
+          className={`hidden lg:inline-flex ${btnStyle} ${activeDrawer === 'history' ? activeBg : ''}`}
           aria-expanded={activeDrawer === 'history'}
         >
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
@@ -119,7 +136,7 @@ export function TopHeader({
         <button
           type="button"
           onClick={() => onToggleDrawer('debugger')}
-          className={`hidden md:inline-flex ${btnBase} ${activeDrawer === 'debugger' ? activeBg : ''}`}
+          className={`hidden lg:inline-flex ${btnStyle} ${activeDrawer === 'debugger' ? activeBg : ''}`}
           aria-expanded={activeDrawer === 'debugger'}
         >
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
@@ -135,11 +152,11 @@ export function TopHeader({
       </div>
 
       {/* Center Agent Identity & Environment */}
-      <div className="flex items-center gap-4 shrink-0" ref={dropdownRef}>
-        <span className="font-headline text-title-sm text-light-on-surface dark:text-dark-on-surface whitespace-nowrap">
+      <div className="flex items-center gap-2 sm:gap-4 min-w-0 shrink" ref={dropdownRef}>
+        <span className="font-headline text-title-sm text-light-on-surface dark:text-dark-on-surface whitespace-nowrap truncate">
           RestroMart AI
         </span>
-        <div className="relative">
+        <div className="relative hidden md:block">
           <button
             type="button"
             onClick={() => setCorridorOpen((v) => !v)}
@@ -210,7 +227,7 @@ export function TopHeader({
         <button
           type="button"
           onClick={() => onToggleDrawer('voice')}
-          className={`hidden lg:inline-flex ${btnBase} ${activeDrawer === 'voice' ? activeBg : ''}`}
+          className={`hidden xl:inline-flex ${btnStyle} ${activeDrawer === 'voice' ? activeBg : ''}`}
           aria-expanded={activeDrawer === 'voice'}
         >
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
@@ -222,7 +239,7 @@ export function TopHeader({
         <button
           type="button"
           onClick={() => onToggleDrawer('vars')}
-          className={`hidden md:inline-flex ${btnBase} ${activeDrawer === 'vars' ? activeBg : ''}`}
+          className={`hidden xl:inline-flex ${btnStyle} ${activeDrawer === 'vars' ? activeBg : ''}`}
           aria-expanded={activeDrawer === 'vars'}
         >
           <span className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
@@ -235,7 +252,7 @@ export function TopHeader({
           type="button"
           onClick={onToggleMockTools}
           aria-pressed={mockToolsOn}
-          className={`hidden sm:inline-flex ${btnBase}`}
+          className={`hidden xl:inline-flex ${btnStyle}`}
           title="Toggle deterministic sandbox scenarios for tool calls"
         >
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
@@ -256,7 +273,7 @@ export function TopHeader({
         <button
           type="button"
           onClick={() => onToggleDrawer('architect')}
-          className={`${btnBase} ${activeDrawer === 'architect' ? activeBg : ''}`}
+          className={`hidden lg:inline-flex ${btnStyle} ${activeDrawer === 'architect' ? activeBg : ''}`}
           aria-expanded={activeDrawer === 'architect'}
           title={`Architect Mode: ${architectActiveCount}/6 safe-write confirmation gates active`}
         >
@@ -270,7 +287,7 @@ export function TopHeader({
         </button>
 
         <span
-          className="h-4 w-px bg-light-outline-variant dark:bg-dark-outline-variant shrink-0 mx-0.5"
+          className="hidden lg:inline-block h-4 w-px bg-light-outline-variant dark:bg-dark-outline-variant shrink-0 mx-0.5"
           aria-hidden="true"
         />
 
@@ -414,5 +431,320 @@ export function TopHeader({
         )}
       </div>
     </header>
+
+    {/* Responsive Side Toggle Sidebar (Desktop & Mobile) */}
+    {mobileMenuOpen && (
+      <div className="fixed inset-0 z-50 flex">
+        <div
+          className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+        <aside
+          aria-label="Mobile navigation sidebar"
+          className="relative w-72 max-w-[85vw] h-full bg-light-surface dark:bg-dark-surface border-r border-light-outline-variant dark:border-dark-outline-variant shadow-lg flex flex-col overflow-y-auto z-10"
+        >
+          <div className="h-14 px-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between shrink-0">
+            <span className="font-headline text-title-sm text-light-on-surface dark:text-dark-on-surface">
+              RestroMart AI
+            </span>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="p-1.5 rounded-[8px] text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+              aria-label="Close menu"
+            >
+              <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                close
+              </span>
+            </button>
+          </div>
+
+          <div className="p-3 space-y-4 flex-1">
+            {/* Primary View Switch */}
+            <div className="space-y-1">
+              <p className="px-2.5 text-[11px] font-mono uppercase tracking-wider text-light-outline dark:text-dark-outline">
+                Workspace
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  onBackClick();
+                  setMobileMenuOpen(false);
+                }}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  {view === 'assistant' ? 'dashboard' : 'graphic_eq'}
+                </span>
+                {view === 'assistant' ? 'Procurement Hub' : 'Voice Assistant'}
+              </button>
+            </div>
+
+            {/* Active Corridor */}
+            <div className="space-y-1">
+              <p className="px-2.5 text-[11px] font-mono uppercase tracking-wider text-light-outline dark:text-dark-outline">
+                Corridor
+              </p>
+              <div className="space-y-1">
+                {CORRIDORS.map((c) => {
+                  const selected = c.id === corridor;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectCorridor(c.id);
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`w-full text-left px-2.5 py-2 rounded-[8px] transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-light-surface-container dark:bg-dark-surface-container'
+                          : 'hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-label text-label-lg text-light-on-surface dark:text-dark-on-surface">
+                          <span
+                            className={`w-2 h-2 rounded-full border-2 ${
+                              selected
+                                ? 'border-status-online bg-status-online'
+                                : 'border-light-outline dark:border-dark-outline'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          {c.label}
+                        </span>
+                        <span className="font-mono text-[11px] text-light-outline dark:text-dark-outline">
+                          {c.radiusLabel}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Upper Tools & Controls */}
+            <div className="space-y-1">
+              <p className="px-2.5 text-[11px] font-mono uppercase tracking-wider text-light-outline dark:text-dark-outline">
+                Controls &amp; Tools
+              </p>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleDrawer('history');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer ${
+                  activeDrawer === 'history' ? activeBg : ''
+                }`}
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  history
+                </span>
+                History
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleDrawer('debugger');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer ${
+                  activeDrawer === 'debugger' ? activeBg : ''
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    bug_report
+                  </span>
+                  Debugger
+                </span>
+                {traceCount > 2 && (
+                  <span className="font-mono text-[11px] text-light-outline dark:text-dark-outline tabular-nums">
+                    {traceCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleDrawer('voice');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer ${
+                  activeDrawer === 'voice' ? activeBg : ''
+                }`}
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  grid_view
+                </span>
+                Voice settings
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleDrawer('vars');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer ${
+                  activeDrawer === 'vars' ? activeBg : ''
+                }`}
+              >
+                <span className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant w-[18px] text-center">
+                  {'{}'}
+                </span>
+                Vars
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleMockTools();
+                }}
+                aria-pressed={mockToolsOn}
+                className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    build
+                  </span>
+                  Mock tools
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-[6px] font-label text-label-sm ${
+                    mockToolsOn
+                      ? 'bg-accent/15 text-accent dark:bg-dark-primary/20 dark:text-dark-primary'
+                      : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                  }`}
+                >
+                  {mockToolsOn ? 'On' : 'Off'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleDrawer('architect');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-left font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer ${
+                  activeDrawer === 'architect' ? activeBg : ''
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <span
+                    className="material-symbols-outlined material-symbols-filled text-[18px] text-architect-blue"
+                    aria-hidden="true"
+                  >
+                    near_me
+                  </span>
+                  Architect
+                </span>
+                <span className="font-mono text-[11px] text-light-outline dark:text-dark-outline tabular-nums">
+                  {architectActiveCount}/6
+                </span>
+              </button>
+            </div>
+
+            {/* Account Section on Mobile */}
+            <div className="space-y-1 pt-2 border-t border-light-outline-variant dark:border-dark-outline-variant">
+              <p className="px-2.5 text-[11px] font-mono uppercase tracking-wider text-light-outline dark:text-dark-outline">
+                Account
+              </p>
+              {!authUser ? (
+                <div className="flex flex-col gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenAuth('signin');
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      login
+                    </span>
+                    Sign in
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenAuth('signup');
+                    }}
+                    className="w-full flex items-center justify-center gap-2 px-2.5 py-2 rounded-[8px] bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-lg cursor-pointer"
+                  >
+                    Sign up
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <div className="px-2.5 py-1.5">
+                    <p className="font-title text-body-sm font-medium text-light-on-surface dark:text-dark-on-surface truncate">
+                      {authUser.fullName}
+                    </p>
+                    <p className="font-mono text-[11px] text-light-outline dark:text-dark-outline truncate">
+                      {authUser.businessName} · {authUser.accountCode}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenAuth('account');
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      manage_accounts
+                    </span>
+                    Account &amp; security
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenVendors();
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] font-label text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      storefront
+                    </span>
+                    {authUser.role === 'SUPPLIER' ? 'My storefront & vendors' : 'Vendors directory'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={signingOut}
+                    onClick={async () => {
+                      setSigningOut(true);
+                      try {
+                        await onLogout();
+                        setMobileMenuOpen(false);
+                      } finally {
+                        setSigningOut(false);
+                      }
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] font-label text-label-lg text-red-700 dark:text-red-400 hover:bg-light-surface-container dark:hover:bg-dark-surface-container disabled:opacity-50 cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      logout
+                    </span>
+                    {signingOut ? 'Signing out…' : 'Sign out'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </aside>
+      </div>
+    )}
+    </>
   );
 }

@@ -1913,7 +1913,7 @@ export async function executeProcurementToolAsync(
       description,
       amountInr,
       customerName: ctx.sessionVars.businessName,
-      customerPhone: normalizedPhone || '+919820458842',
+      customerPhone: normalizedPhone || ctx.sessionVars.phone || '+919820458842',
     });
 
     if (!created.ok) {
@@ -2031,7 +2031,7 @@ export async function executeProcurementToolAsync(
       response,
       card,
       suggestedPrompts: [
-        'Use UPI success@razorpay and send OTP to 9820458842',
+        `Use UPI success@razorpay and send OTP to ${(ctx.sessionVars.phone || '+919820458842').replace(/^\+91/, '')}`,
         'Pay using Card and send OTP',
       ],
       trace: makeTrace('ok', response, { confirmed: false, gated: true }),
@@ -2063,7 +2063,7 @@ export async function executeProcurementToolAsync(
             : 'Wholesale procurement payment (Demo)',
           amountInr: due?.amountInr || 2500,
           customerName: ctx.sessionVars.businessName,
-          customerPhone: phoneNumber || '+919820458842',
+          customerPhone: phoneNumber || ctx.sessionVars.phone || '+919820458842',
         });
         if (!created.ok) {
           const response = { confirmed: false, error: 'NO_ACTIVE_ORDER', message: created.error };
