@@ -1,7 +1,5 @@
 # RestroMart AI — Multilingual Voice & Procurement Assistant
 
-**Live Deployment:** [https://restromart-ai-voice-assistant.vercel.app/](https://restromart-ai-voice-assistant.vercel.app/)
-
 RestroMart AI is a full-stack, mobile-responsive B2B restaurant procurement platform powered by **Gemini Live API** (`gemini-4-live`), **Gemini TTS** (`gemini-3.8-flash-lite-tts`), **Neon PostgreSQL**, and **Vercel Serverless Functions**. It enables restaurant buyers and wholesale vendors to manage deliveries, run live SOS vendor bidding polls, track mandi rates, and settle 7-day Udhaar Khata invoices via a structured dashboard or a real-time multilingual voice and chat assistant.
 
 ---
